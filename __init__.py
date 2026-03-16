@@ -17,6 +17,7 @@ from .processing import (
     remove_contam_precursors,
     assign_metadata,
     maxlfq_normalize,
+    median_normalize,
     apply_normalization,
     build_pcadf,
     filter_runs,
