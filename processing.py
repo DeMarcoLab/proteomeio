@@ -467,6 +467,87 @@ def iterative_impute(pcadf, estimator=None, n_estimators=50, max_depth=10,
     return result
 
 
+def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation'):
+    """Impute missing values with sklearn.impute.KNNImputer.
+
+    Parameters
+    ----------
+    pcadf : DataFrame
+        Run × Protein matrix (NaN = missing, will be treated as 0 for the
+        imputer to match `iterative_impute` behavior).
+    n_neighbors : int
+        Number of neighboring samples to use.
+    weights : str or callable
+        Weighting function passed to KNNImputer (e.g. 'uniform' or 'distance').
+    metric : str
+        Distance metric passed to KNNImputer (default 'correlation', i.e.
+        1 - Pearson correlation). Note: missing values are treated as zeros
+        (consistent with `iterative_impute`) so correlations are computed on
+        the zero-filled data.
+
+    Returns
+    -------
+    imputed : DataFrame
+        Imputed matrix, same shape/index/columns as input.
+    """
+    from sklearn.impute import KNNImputer
+
+    # Identify columns that are entirely missing (all-NaN)
+    all_missing_cols = pcadf.columns[pcadf.isna().all(axis=0)]
+    valid_cols = pcadf.columns.difference(all_missing_cols)
+
+    # If no valid columns, return a DataFrame of NaNs with original shape
+    if len(valid_cols) == 0:
+        return pd.DataFrame(np.nan, index=pcadf.index, columns=pcadf.columns)
+
+    data_valid = pcadf[valid_cols]
+
+    # If correlation metric requested, build a callable that ignores NaNs
+    if metric == 'correlation':
+        def _corr_dist(x, y):
+            x = np.asarray(x, dtype=float)
+            y = np.asarray(y, dtype=float)
+            mask = ~np.isnan(x) & ~np.isnan(y)
+            if mask.sum() < 2:
+                return 1.0
+            x2 = x[mask]
+            y2 = y[mask]
+            xm = x2.mean()
+            ym = y2.mean()
+            num = np.sum((x2 - xm) * (y2 - ym))
+            den = np.sqrt(np.sum((x2 - xm) ** 2) * np.sum((y2 - ym) ** 2))
+            if den == 0:
+                return 1.0
+            r = num / den
+            return 1.0 - r
+
+        imputer = KNNImputer(n_neighbors=n_neighbors, weights=weights,
+                             metric=_corr_dist, missing_values=np.nan)
+        data = imputer.fit_transform(data_valid.values)
+        result = pd.DataFrame(data, index=pcadf.index, columns=valid_cols)
+    else:
+        # Fallback behavior: treat zeros as missing to match iterative_impute
+        zerodf = pcadf.fillna(0)
+        all_zero_cols = zerodf.columns[(zerodf == 0).all(axis=0)]
+        valid_cols_zero = zerodf.columns.difference(all_zero_cols)
+        zerodf_valid = zerodf[valid_cols_zero]
+
+        imputer = KNNImputer(n_neighbors=n_neighbors, weights=weights,
+                             metric=metric, missing_values=0)
+        data = imputer.fit_transform(zerodf_valid)
+        result = pd.DataFrame(data, index=zerodf.index, columns=valid_cols_zero)
+
+        # Re-attach all-zero columns as NaN (no imputation possible)
+        if len(all_zero_cols) > 0:
+            for col in all_zero_cols:
+                result[col] = np.nan
+            result = result[zerodf.columns]
+
+    # Ensure original column order
+    result = result.reindex(columns=pcadf.columns)
+    return result
+
+
 # Read imputed data
 def read_imputed(path, index_col=0):
     """Read a previously saved imputed CSV."""

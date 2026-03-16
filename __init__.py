@@ -24,6 +24,7 @@ from .processing import (
     split_by_group,
     harmony_correct,
     iterative_impute,
+    knn_impute,
     read_imputed,
     run_limma,
     run_limma_multicond,
@@ -60,8 +61,9 @@ from .impute_plots import (
 __all__ = [
     # processing
     'fromreport', 'cleanreport', 'remove_contam_precursors', 'assign_metadata',
-    'maxlfq_normalize', 'apply_normalization', 'build_pcadf', 'filter_runs',
-    'split_by_group', 'harmony_correct', 'iterative_impute', 'read_imputed',
+    'maxlfq_normalize', 'median_normalize', 'apply_normalization', 'build_pcadf', 
+    'filter_runs', 'split_by_group', 'harmony_correct', 'iterative_impute', 'read_imputed',
+    'knn_impute',
     'run_limma', 'run_limma_multicond', 'read_limma', 'limma_batch_correct', 'go_enrichment',
     # plotting
     'plot_pg_counts', 'plot_pg_hist', 'plot_quan_boxplots', 'plot_pca_3d',
