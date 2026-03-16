@@ -1,0 +1,6 @@
+# Ignore Python bytecode and cache directories
+__pycache__/
+**/__pycache__/
+*.py[cod]
+# Optional: pytest cache
+.pytest_cache/
