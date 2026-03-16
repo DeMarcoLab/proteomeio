@@ -1,0 +1,367 @@
+"""
+proteomeio.plotting
+===================
+Plotting functions: PG counts, boxplots, 3-D PCA, volcano, std-vs-median,
+Leiden clustering sweep.
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.decomposition import PCA
+import scanpy as sc
+import anndata
+
+
+# ---------------------------------------------------------------------------
+## Plotting
+# ---------------------------------------------------------------------------
+
+# PG count by run
+def plot_pg_counts(fullprotdf, quan_col='PG.MaxLFQ', figsize=(15, 4)):
+    """Bar chart of quantified protein-group counts per run."""
+    counts = (
+        fullprotdf[fullprotdf[quan_col] > 0]
+        .groupby(['Run', 'Batch_Condition', 'Batch'])
+        .size()
+        .reset_index(name='n_proteins')
+    )
+    sns.set(style='whitegrid')
+    plt.figure(figsize=figsize)
+    plt.ylim(0, counts['n_proteins'].max() + 1000)
+    sns.barplot(data=counts, x='Run', y='n_proteins', hue='Batch_Condition')
+    plt.xlabel('Run')
+    plt.ylabel('Number of PGs')
+    plt.xticks(rotation=45, ha='right')
+    plt.tight_layout()
+    plt.show()
+    return counts
+
+
+# Histogram of PG counts per batch
+def plot_pg_hist(counts, figsize_per_batch=(6, 4)):
+    """One histogram subplot per batch showing PG-count distribution."""
+    batches = counts['Batch'].unique()
+    n = len(batches)
+    fig, axes = plt.subplots(1, n, figsize=(figsize_per_batch[0] * n,
+                                             figsize_per_batch[1]),
+                              sharey=True)
+    if n == 1:
+        axes = [axes]
+    for ax, b in zip(axes, batches):
+        subset = counts[counts['Batch'] == b]
+        sns.histplot(data=subset, x='n_proteins', hue='Batch_Condition',
+                     bins=40, kde=True, ax=ax)
+        ax.set_title(f'Batch: {b}')
+        ax.set_xlabel('Number of proteins')
+        ax.set_ylabel('Frequency')
+    plt.tight_layout()
+    plt.show()
+
+
+# Quan distribution by run
+def plot_quan_boxplots(df, quan_cols=None, figsize=(15, 30)):
+    """Side-by-side boxplots of quantity columns per run.
+
+    Parameters
+    ----------
+    df : DataFrame
+        Long-form table with ``Run``, ``Batch_Condition``, and quantity cols.
+    quan_cols : list[str] or None
+        Columns to plot.  Defaults to ``['PG.MaxLFQ', 'log.Q.Value']``.
+    """
+    if quan_cols is None:
+        quan_cols = ['PG.MaxLFQ', 'log.Q.Value']
+    quan_cols = [c for c in quan_cols if c in df.columns]
+    n = len(quan_cols)
+    if n == 0:
+        return
+    fig, axes = plt.subplots(1, n, figsize=figsize, sharey=True)
+    if n == 1:
+        axes = [axes]
+    for ax, col in zip(axes, quan_cols):
+        ax.set_title(col)
+        sns.boxplot(df.sort_values(by='Run'), x=col, y='Run',
+                    hue='Batch_Condition', ax=ax)
+    plt.tight_layout()
+    plt.show()
+
+
+# PCA colored by batch and condition
+def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
+                colors=None, color_df=None, n_components=3, figsize=(15, 15)):
+    """Three-panel 3-D PCA: batch/condition, mean expression, missingness.
+
+    Parameters
+    ----------
+    pcadf : DataFrame
+        Run × Protein matrix.
+    batches, conditions : list
+        Batch and condition labels.
+    clean_bybatch : dict
+        ``{batch: sub_df}`` used to determine which conditions exist
+        in each batch.
+    colors : dict or None
+        ``{'batch|condition': color}`` mapping.
+    color_df : DataFrame or None
+        Optional alternative DataFrame (same shape/index/columns as ``pcadf``)
+        used to compute the "# Nonzero" values for the third subplot. When
+        provided, nonzero counts are taken from this dataframe instead of
+        ``pcadf``.
+    """
+    zerodf = pcadf.fillna(0)
+    pca = PCA(n_components=n_components).fit(zerodf)
+    X = pca.transform(zerodf)
+
+    mean_quan = pcadf.apply(lambda row: np.nanmean(row.values), axis=1).tolist()
+    if color_df is not None:
+        run_missingness = color_df.notna().sum(axis=1)
+    else:
+        run_missingness = pcadf.notna().sum(axis=1)
+
+    fig, axs = plt.subplots(1, 3, figsize=figsize,
+                             subplot_kw={'projection': '3d'})
+    labels_list = [None, mean_quan, run_missingness]
+    titles = ['Batch|Condition', 'Mean expression', '# Nonzero']
+
+    for j, ax in enumerate(axs):
+        if j == 0 and colors is not None:
+            for batch in batches:
+                for condition in conditions:
+                    key = f'{batch}|{condition}'
+                    if key not in colors:
+                        continue
+                    mask = (pcadf.index.to_series().str.contains(batch) &
+                            pcadf.index.to_series().str.contains(condition))
+                    subX = X[mask.values]
+                    if len(subX) == 0:
+                        continue
+                    ax.plot(subX[:, 0], subX[:, 1], subX[:, 2],
+                            marker='o', linestyle='', color=colors[key],
+                            label=key)
+            ax.legend(bbox_to_anchor=(0., -0.5), loc='lower left')
+        else:
+            scatter = ax.scatter(X[:, 0], X[:, 1], X[:, 2],
+                                 c=labels_list[j], cmap='viridis')
+            ax.legend(*scatter.legend_elements())
+        ax.set(title=titles[j], xlabel='PC0', ylabel='PC1', zlabel='PC2')
+        ax.xaxis.set_ticklabels([])
+        ax.yaxis.set_ticklabels([])
+        ax.zaxis.set_ticklabels([])
+    plt.show()
+    return X, pca
+
+
+# Volcano plot
+def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
+                 highlight=None, pcadf=None, xlim=(-4, 4), ylim=(-1, 25),
+                 figsize=(8, 6), ax=None, title='Volcano plot'):
+    """Volcano plot from limma results.
+
+    Parameters
+    ----------
+    limma_df : DataFrame
+        Limma result.
+    highlight : list or None
+        Protein IDs to highlight in red.
+    pcadf : DataFrame or None
+        If provided, points are colored by missingness fraction.
+    ax : matplotlib.axes.Axes or None
+        Axes to draw on. If None, a new figure is created.
+    title : str
+        Subplot title.
+    """
+    from adjustText import adjust_text
+    import matplotlib.colors as mcolors
+    import matplotlib.cm as cm
+
+    create_fig = ax is None
+    if create_fig:
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.figure
+
+    x = limma_df[coef_col]
+    y = -np.log10(limma_df[pval_col])
+
+    if pcadf is not None:
+        frac_missing = limma_df.index.to_series().apply(
+            lambda g: pcadf[g].isna().mean() if g in pcadf.columns else 0
+        )
+        norm = mcolors.Normalize(vmin=0, vmax=1)
+        sc_ = ax.scatter(x, y, c=frac_missing, cmap=cm.viridis,
+                         norm=norm, edgecolor='none', alpha=0.8)
+        fig.colorbar(sc_, ax=ax, label='Fraction missing')
+    else:
+        ax.scatter(x, y, label='all genes')
+
+    if highlight:
+        hl_mask = limma_df.index.isin(highlight)
+        ax.scatter(x[hl_mask], y[hl_mask], c='red', zorder=5,
+                   label='highlighted')
+        texts = []
+        for idx in limma_df.index[hl_mask]:
+            texts.append(ax.annotate(
+                str(idx), (x[idx], y[idx]), color='red', fontsize=9))
+        adjust_text(texts, ax=ax,
+                    arrowprops=dict(arrowstyle='-', color='gray', lw=0.5))
+
+    ax.set_xlim(*xlim)
+    ax.set_ylim(*ylim)
+    ax.set_xlabel(coef_col)
+    ax.set_ylabel(f'-log10({pval_col})')
+    ax.set_title(title)
+    ax.legend()
+    if create_fig:
+        plt.show()
+
+
+# Std vs coef.cond (gene-wise scatter)
+def plot_std_vs_median(pca_bycondition, conditions,
+                       genes_interest=None, figsize=(10, 8)):
+    """Gene-wise scatter: within-condition std vs median for each condition.
+
+    Parameters
+    ----------
+    pca_bycondition : dict
+        ``{condition: DataFrame}`` Run × Protein slices.
+    conditions : list of str
+        Two condition labels.
+    genes_interest : dict or None
+        ``{gene_name: protein_id}`` for labelling special points.
+    """
+    from matplotlib.gridspec import GridSpec
+
+    palette = list(sns.color_palette('tab10', len(conditions)))
+    records = []
+    for ci, cond in enumerate(conditions):
+        df = pca_bycondition[cond]
+        for gene in df.columns:
+            vals = df[gene].dropna()
+            if len(vals) == 0:
+                continue
+            records.append(dict(gene=gene, std=np.std(vals),
+                                median=np.median(vals),
+                                condition=cond, color=palette[ci]))
+
+    rdf = pd.DataFrame(records)
+    fig = plt.figure(figsize=figsize)
+    gs = GridSpec(2, 1, height_ratios=[4, 1], hspace=0.05)
+    ax_scatter = fig.add_subplot(gs[0])
+    ax_histx = fig.add_subplot(gs[1], sharex=ax_scatter)
+
+    for ci, cond in enumerate(conditions):
+        sub = rdf[rdf['condition'] == cond]
+        ax_scatter.scatter(sub['std'], sub['median'],
+                           alpha=0.6, color=palette[ci], label=cond)
+
+    if genes_interest:
+        gene_to_key = {v: k for k, v in genes_interest.items()}
+        for _, row in rdf.iterrows():
+            if row['gene'] in gene_to_key:
+                ax_scatter.text(row['std'], row['median'],
+                                gene_to_key[row['gene']],
+                                fontsize=10, fontweight='bold',
+                                color=row['color'], ha='right', va='bottom')
+
+    ax_scatter.set_ylabel('Median Quantity')
+    ax_scatter.set_title('Gene-wise: Std vs Median')
+    ax_scatter.legend()
+
+    for ci, cond in enumerate(conditions):
+        sub = rdf[rdf['condition'] == cond]
+        ax_histx.hist(sub['std'], bins=30, color=palette[ci],
+                      alpha=0.5, label=cond)
+    ax_histx.set_ylabel('Count')
+    ax_histx.set_xlabel('Standard Deviation')
+    plt.setp(ax_scatter.get_xticklabels(), visible=False)
+    plt.tight_layout()
+    plt.show()
+
+
+# Leiden clustering sweep with silhouette scores
+def leiden_sweep(data, n_comps=50, n_neighbors=10, k_range=range(1, 6),
+                 res_grid=None, random_state=42, figsize=(18, 4)):
+    """Sweep Leiden resolution to target k=1..5 clusters, plot 3-D PCA
+    per k and a silhouette-score line plot.
+
+    Parameters
+    ----------
+    data : DataFrame or np.ndarray
+        Run × feature matrix (may be raw, harmony-corrected, or imputed).
+
+    Returns
+    -------
+    labels_for_k : dict
+        ``{k: np.ndarray}`` cluster labels.
+    sil_scores : list
+        Silhouette score for each k.
+    """
+    from sklearn.metrics import silhouette_score as sil
+
+    if res_grid is None:
+        res_grid = np.linspace(0.01, 5.0, 200)
+
+    adata = sc.AnnData(np.asarray(data, dtype='float32').copy())
+    sc.tl.pca(adata, n_comps=n_comps, svd_solver='arpack')
+    sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_comps)
+
+    labels_for_k = {}
+    sil_scores = []
+    res_used = {}
+
+    for k in k_range:
+        if k == 1:
+            labels_for_k[k] = np.zeros(adata.n_obs, dtype=int)
+            sil_scores.append(np.nan)
+            res_used[k] = np.nan
+            continue
+        best, best_diff, best_res, found = None, np.inf, None, False
+        for res in res_grid:
+            sc.tl.leiden(adata, resolution=float(res),
+                         key_added='leiden_tmp', random_state=random_state)
+            labels = adata.obs['leiden_tmp'].astype('category').cat.codes.values
+            diff = abs(len(np.unique(labels)) - k)
+            if diff < best_diff:
+                best_diff, best, best_res = diff, labels.copy(), float(res)
+            if len(np.unique(labels)) == k:
+                try:
+                    score = sil(adata.obsm['X_pca'][:, :3], labels)
+                except Exception:
+                    score = np.nan
+                labels_for_k[k] = labels
+                sil_scores.append(score)
+                res_used[k] = float(res)
+                found = True
+                break
+        if not found:
+            try:
+                score = sil(adata.obsm['X_pca'][:, :3], best)
+            except Exception:
+                score = np.nan
+            labels_for_k[k] = best
+            sil_scores.append(score)
+            res_used[k] = best_res
+
+    # Plot
+    X = adata.obsm['X_pca'][:, :3]
+    fig = plt.figure(figsize=figsize)
+    axs = [fig.add_subplot(1, len(k_range) + 1, i + 1, projection='3d')
+           for i in range(len(k_range))]
+    for idx, k in enumerate(k_range):
+        ax = axs[idx]
+        scatter = ax.scatter(X[:, 0], X[:, 1], X[:, 2],
+                             c=labels_for_k[k], cmap='tab20')
+        ax.set_title(f'k={k} (res={round(res_used.get(k, 0), 2)})')
+    fig.colorbar(scatter, ax=axs, shrink=0.6)
+
+    fig2, ax2 = plt.subplots(figsize=(6, 4))
+    ax2.plot(list(k_range), sil_scores, marker='o')
+    ax2.set_xlabel('k')
+    ax2.set_ylabel('Silhouette score')
+    ax2.set_xticks(list(k_range))
+    ax2.set_title('Silhouette scores (Leiden)')
+    plt.show()
+
+    return labels_for_k, sil_scores
