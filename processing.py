@@ -467,7 +467,7 @@ def iterative_impute(pcadf, estimator=None, n_estimators=50, max_depth=10,
     return result
 
 
-def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation'):
+def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation', missing_values=np.nan):
     """Impute missing values with sklearn.impute.KNNImputer.
 
     Parameters
@@ -481,9 +481,11 @@ def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation'):
         Weighting function passed to KNNImputer (e.g. 'uniform' or 'distance').
     metric : str
         Distance metric passed to KNNImputer (default 'correlation', i.e.
-        1 - Pearson correlation). Note: missing values are treated as zeros
-        (consistent with `iterative_impute`) so correlations are computed on
-        the zero-filled data.
+        1 - Pearson correlation).
+    missing_values : scalar, optional
+        Value to treat as missing for the imputer and distance computation
+        (default ``np.nan``). If ``np.nan``, missingness is detected with
+        ``np.isnan``; otherwise exact equality to *missing_values* is used.
 
     Returns
     -------
@@ -504,10 +506,18 @@ def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation'):
 
     # If correlation metric requested, build a callable that ignores NaNs
     if metric == 'correlation':
-        def _corr_dist(x, y):
+        # Build missingness tester depending on missing_values
+        if isinstance(missing_values, float) and np.isnan(missing_values):
+            def _is_missing(arr):
+                return np.isnan(arr)
+        else:
+            def _is_missing(arr):
+                return np.asarray(arr) == missing_values
+
+        def _corr_dist(x, y, missing_values=np.nan):
             x = np.asarray(x, dtype=float)
             y = np.asarray(y, dtype=float)
-            mask = ~np.isnan(x) & ~np.isnan(y)
+            mask = ~(_is_missing(x) | _is_missing(y))
             if mask.sum() < 2:
                 return 1.0
             x2 = x[mask]
@@ -522,7 +532,7 @@ def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation'):
             return 1.0 - r
 
         imputer = KNNImputer(n_neighbors=n_neighbors, weights=weights,
-                             metric=_corr_dist, missing_values=np.nan)
+                             metric=_corr_dist, missing_values=missing_values)
         data = imputer.fit_transform(data_valid.values)
         result = pd.DataFrame(data, index=pcadf.index, columns=valid_cols)
     else:
@@ -533,7 +543,7 @@ def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation'):
         zerodf_valid = zerodf[valid_cols_zero]
 
         imputer = KNNImputer(n_neighbors=n_neighbors, weights=weights,
-                             metric=metric, missing_values=0)
+                     metric=metric, missing_values=missing_values)
         data = imputer.fit_transform(zerodf_valid)
         result = pd.DataFrame(data, index=zerodf.index, columns=valid_cols_zero)
 
