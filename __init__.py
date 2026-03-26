@@ -31,6 +31,7 @@ from .processing import (
     read_limma,
     limma_batch_correct,
     go_enrichment,
+    go_enrichment_clusterprofiler,
 )
 
 from .plotting import (
@@ -64,7 +65,8 @@ __all__ = [
     'maxlfq_normalize', 'median_normalize', 'apply_normalization', 'build_pcadf', 
     'filter_runs', 'split_by_group', 'harmony_correct', 'iterative_impute', 'read_imputed',
     'knn_impute',
-    'run_limma', 'run_limma_multicond', 'read_limma', 'limma_batch_correct', 'go_enrichment',
+    'run_limma', 'run_limma_multicond', 'read_limma', 'limma_batch_correct',
+    'go_enrichment', 'go_enrichment_clusterprofiler',
     # plotting
     'plot_pg_counts', 'plot_pg_hist', 'plot_quan_boxplots', 'plot_pca_3d',
     'plot_volcano', 'plot_std_vs_median', 'leiden_sweep',

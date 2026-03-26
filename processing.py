@@ -7,6 +7,8 @@ batch correction, imputation, and limma wrappers.
 
 import os
 import subprocess
+import shutil
+import tempfile
 
 import pandas as pd
 import numpy as np
@@ -158,9 +160,10 @@ def assign_metadata(df, run_meta,
     df : DataFrame
         DIA-NN report (any stage).
     run_meta : dict or DataFrame
-        If a dict: ``{run_substring: {'batch': str, 'condition': str}}``.
+        If a dict: ``{run_value: {'batch': str, 'condition': str}}``.
         If a DataFrame: must have columns ``[run_col, batch_col, cond_col]``;
-        ``run_col`` values are matched as substrings of the report Run column.
+        ``run_col`` values are matched by equality against the report
+        Run column (comparison is type-agnostic via string normalization).
     run_col, batch_col, cond_col : str
         Column names.
 
@@ -174,14 +177,16 @@ def assign_metadata(df, run_meta,
     df['Batch'] = np.nan
     df['Condition'] = np.nan
 
+    run_values = df[run_col].astype(str)
+
     if isinstance(run_meta, dict):
         for key, meta in run_meta.items():
-            mask = df[run_col].str.contains(key, na=False)
+            mask = run_values.eq(str(key))
             df.loc[mask, 'Batch'] = meta.get('batch', np.nan)
             df.loc[mask, 'Condition'] = meta.get('condition', np.nan)
     elif isinstance(run_meta, pd.DataFrame):
         for _, row in run_meta.iterrows():
-            mask = df[run_col].str.contains(str(row[run_col]), na=False)
+            mask = run_values.eq(str(row[run_col]))
             df.loc[mask, 'Batch'] = row[batch_col]
             df.loc[mask, 'Condition'] = row[cond_col]
     else:
@@ -812,3 +817,128 @@ def go_enrichment(limma_df, conditions_col='Coef.cond', pval_col='P.value.cond',
     enrich_up = sc.queries.enrich(list(up.index), org=organism)
     enrich_down = sc.queries.enrich(list(down.index), org=organism)
     return enrich_up, enrich_down
+
+
+def go_enrichment_clusterprofiler(
+    limma_df,
+    conditions_col='Coef.cond',
+    pval_col='P.value.cond',
+    fc_range=(1, 6),
+    pval_thresh=0.01,
+    orgdb='org.Mm.eg.db',
+    ont='BP',
+    keytype='AUTO',
+    p_adjust_method='BH',
+    qvalue_cutoff=0.05,
+    universe=None,
+    rscript='Rscript',
+    output_dir=None,
+):
+    """Run GO enrichment for up/down DE proteins via clusterProfiler.
+
+    This mirrors :func:`go_enrichment` gene selection but delegates GO
+    enrichment to an R helper script using ``clusterProfiler::enrichGO``.
+
+    Parameters
+    ----------
+    limma_df : DataFrame
+        Limma result (index = protein or gene identifiers).
+    conditions_col, pval_col : str
+        Column names for fold-change coefficient and p-value.
+    fc_range : tuple
+        ``(min_abs_fc, max_abs_fc)`` for selecting significant genes.
+    pval_thresh : float
+        P-value cutoff.
+    orgdb : str
+        OrgDb package name for clusterProfiler (e.g. ``org.Mm.eg.db``).
+    ont : str
+        GO ontology passed to enrichGO (``BP``, ``CC``, ``MF``, ``ALL``).
+    keytype : str
+        Identifier type for input genes. Use ``AUTO`` to auto-detect common
+        UniProt IDs and map them to symbols.
+    p_adjust_method : str
+        Multiple-testing correction method for enrichGO.
+    qvalue_cutoff : float
+        q-value cutoff for enrichGO.
+    universe : list-like or None
+        Optional background gene list for enrichment testing. If provided,
+        this is passed as the ``universe`` argument to ``enrichGO``.
+    rscript : str
+        Path to the ``Rscript`` executable.
+    output_dir : str or None
+        Optional directory for temporary input/output CSV files.
+
+    Returns
+    -------
+    enrich_up, enrich_down : DataFrames
+        clusterProfiler enrichment tables for up/down lists.
+    """
+    fc_lo, fc_hi = fc_range
+    sig_mask = limma_df[pval_col] < pval_thresh
+
+    up = limma_df[(limma_df[conditions_col] > fc_lo) &
+                  (limma_df[conditions_col] < fc_hi) & sig_mask]
+    down = limma_df[(limma_df[conditions_col] < -fc_lo) &
+                    (limma_df[conditions_col] > -fc_hi) & sig_mask]
+
+    genes_up = [str(g) for g in up.index]
+    genes_down = [str(g) for g in down.index]
+
+    if len(genes_up) == 0 and len(genes_down) == 0:
+        return pd.DataFrame(), pd.DataFrame()
+
+    tmp_root = None
+    work_dir = output_dir
+    if work_dir is None:
+        tmp_root = tempfile.mkdtemp(prefix='proteomeio_clusterprofiler_')
+        work_dir = tmp_root
+    os.makedirs(work_dir, exist_ok=True)
+
+    try:
+        input_csv = os.path.join(work_dir, 'clusterprofiler_input.csv')
+        universe_csv = os.path.join(work_dir, 'clusterprofiler_universe.csv')
+        up_out = os.path.join(work_dir, 'clusterprofiler_up.csv')
+        down_out = os.path.join(work_dir, 'clusterprofiler_down.csv')
+
+        in_df = pd.DataFrame({
+            'gene': genes_up + genes_down,
+            'direction': ['up'] * len(genes_up) + ['down'] * len(genes_down),
+        })
+        in_df.to_csv(input_csv, index=False)
+
+        if universe is not None:
+            universe_series = pd.Series(list(universe), dtype='object').dropna().astype(str)
+            pd.DataFrame({'gene': universe_series}).to_csv(universe_csv, index=False)
+        else:
+            universe_csv = ''
+
+        _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+        r_script_path = os.path.join(_pkg_dir, 'clusterprofiler_go.r')
+
+        cmd = [
+            rscript,
+            r_script_path,
+            input_csv,
+            up_out,
+            down_out,
+            orgdb,
+            ont,
+            keytype,
+            p_adjust_method,
+            str(qvalue_cutoff),
+            universe_csv,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        print(result.stdout)
+        if result.returncode != 0:
+            print(result.stderr)
+            raise RuntimeError(
+                f'clusterProfiler enrichment failed (exit {result.returncode})'
+            )
+
+        enrich_up = pd.read_csv(up_out) if os.path.exists(up_out) and os.path.getsize(up_out) > 0 else pd.DataFrame()
+        enrich_down = pd.read_csv(down_out) if os.path.exists(down_out) and os.path.getsize(down_out) > 0 else pd.DataFrame()
+        return enrich_up, enrich_down
+    finally:
+        if tmp_root is not None:
+            shutil.rmtree(tmp_root, ignore_errors=True)
