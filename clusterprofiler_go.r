@@ -15,18 +15,33 @@ p_adjust_method <- if (length(args) >= 7) args[[7]] else "BH"
 qvalue_cutoff <- if (length(args) >= 8) as.numeric(args[[8]]) else 0.05
 universe_csv <- if (length(args) >= 9) args[[9]] else ""
 
-if (!requireNamespace("clusterProfiler", quietly = TRUE)) {
-  stop("Please install clusterProfiler")
+ensure_cran_pkg <- function(pkg) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    message(sprintf("Installing missing CRAN package: %s", pkg))
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+  }
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    stop(sprintf("Failed to install required CRAN package: %s", pkg))
+  }
 }
-if (!requireNamespace("AnnotationDbi", quietly = TRUE)) {
-  stop("Please install AnnotationDbi")
+
+ensure_bioc_pkg <- function(pkg) {
+  if (!requireNamespace("BiocManager", quietly = TRUE)) {
+    install.packages("BiocManager", repos = "https://cloud.r-project.org")
+  }
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    message(sprintf("Installing missing Bioconductor package: %s", pkg))
+    BiocManager::install(pkg, ask = FALSE, update = FALSE)
+  }
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    stop(sprintf("Failed to install required Bioconductor package: %s", pkg))
+  }
 }
-if (!requireNamespace(orgdb_pkg, quietly = TRUE)) {
-  stop(sprintf("Please install %s", orgdb_pkg))
-}
-if (!requireNamespace("readr", quietly = TRUE)) {
-  stop("Please install readr")
-}
+
+ensure_bioc_pkg("clusterProfiler")
+ensure_bioc_pkg("AnnotationDbi")
+ensure_bioc_pkg(orgdb_pkg)
+ensure_cran_pkg("readr")
 
 suppressPackageStartupMessages(library(clusterProfiler))
 suppressPackageStartupMessages(library(readr))
@@ -63,11 +78,12 @@ normalize_genes <- function(gene_vec) {
     return(character(0))
   }
 
+  cleaned <- unique(vapply(toks, clean_token, FUN.VALUE = ""))
+
   if (toupper(keytype) != "AUTO") {
-    return(unique(toks))
+    return(unique(cleaned[cleaned != ""]))
   }
 
-  cleaned <- unique(vapply(toks, clean_token, FUN.VALUE = ""))
   is_uniprot <- grepl("^[A-NR-Z][0-9][A-Z0-9]{3}[0-9]$|^A0A[0-9A-Z]{7,}$", cleaned)
   if (sum(is_uniprot) == 0) {
     return(unique(toks))
@@ -107,17 +123,15 @@ run_enrich <- function(genes) {
   }
 
   resolved_keytype <- ifelse(toupper(keytype) == "AUTO", "SYMBOL", keytype)
-  enr <- tryCatch(
-    clusterProfiler::enrichGO(
-      gene = genes,
-      universe = universe_genes,
-      OrgDb = orgdb,
-      keyType = resolved_keytype,
-      ont = ont,
-      pAdjustMethod = p_adjust_method,
-      qvalueCutoff = qvalue_cutoff
-    ),
-    error = function(e) NULL
+  enr <- clusterProfiler::enrichGO(
+    gene = genes,
+    universe = universe_genes,
+    OrgDb = orgdb,
+    keyType = resolved_keytype,
+    ont = ont,
+    pvalueCutoff = 1,
+    pAdjustMethod = p_adjust_method,
+    qvalueCutoff = qvalue_cutoff
   )
 
   if (is.null(enr)) {

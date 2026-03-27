@@ -814,8 +814,14 @@ def go_enrichment(limma_df, conditions_col='Coef.cond', pval_col='P.value.cond',
     down = limma_df[(limma_df[conditions_col] < -fc_lo) &
                     (limma_df[conditions_col] > -fc_hi) & sig_mask]
 
-    enrich_up = sc.queries.enrich(list(up.index), org=organism)
-    enrich_down = sc.queries.enrich(list(down.index), org=organism)
+    # Propagate cutoff to g:Profiler; otherwise Scanpy defaults can apply
+    # an implicit user_threshold of 0.05.
+    gp_kwargs = {
+        'user_threshold': float(pval_thresh),
+    }
+
+    enrich_up = sc.queries.enrich(list(up.index), org=organism, gprofiler_kwargs=gp_kwargs)
+    enrich_down = sc.queries.enrich(list(down.index), org=organism, gprofiler_kwargs=gp_kwargs)
     return enrich_up, enrich_down
 
 
@@ -928,7 +934,16 @@ def go_enrichment_clusterprofiler(
             str(qvalue_cutoff),
             universe_csv,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+
+        # Ensure the R subprocess can resolve compiler/toolchain binaries from
+        # the same runtime as the requested Rscript executable.
+        env = os.environ.copy()
+        rscript_path = shutil.which(rscript) if os.path.basename(str(rscript)) == str(rscript) else str(rscript)
+        r_bin_dir = os.path.dirname(rscript_path) if rscript_path else ''
+        if r_bin_dir:
+            env['PATH'] = r_bin_dir + os.pathsep + env.get('PATH', '')
+
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         print(result.stdout)
         if result.returncode != 0:
             print(result.stderr)
