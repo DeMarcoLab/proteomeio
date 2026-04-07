@@ -664,7 +664,7 @@ def feature_cut_smooth_min(pcadf, cutoff=None, plot=True):
             # smoothed max variance overlay + cutoff line
             ax_scatter.plot(xs_max, ys_smooth, color='orange', marker='.', lw=2,
                             ms=4, label='Smoothed max variance')
-            ax_scatter.axvline(x_min, color='black', linestyle=':', linewidth=1.5)
+            ax_scatter.axvline((cutoff if cutoff is not None else x_min), color='black', linestyle=':', linewidth=1.5)
             y_text = yedges[-1]
             ax_scatter.text(x_min, y_text * 0.95, f'x={x_min:.2f}',
                             color='black', ha='left', va='top', fontsize=8,
@@ -906,10 +906,26 @@ def limma_batch_correct(imputed, limma_df, coef_prefix='Coef.'):
     coef_cols = [c for c in limma_df.columns
                  if isinstance(c, str) and c.startswith(coef_prefix)
                  and not c.endswith('cond')]
+
+    if not coef_cols:
+        return corrected
+
+    coef_df = limma_df[coef_cols]
     for coef in coef_cols:
         tag = coef.split(coef_prefix)[-1]
+
+        # For each protein, reference this batch to the mean of the other
+        # *available* (non-NaN) batch coefficients. If either side is NaN,
+        # do not correct (diff=0).
         others = [c for c in coef_cols if c != coef]
-        diff = limma_df[coef] - limma_df[others].mean(axis=1)
+        if others:
+            other_mean = coef_df[others].mean(axis=1, skipna=True)
+            other_mean = other_mean.where(coef_df[others].notna().any(axis=1), np.nan)
+        else:
+            other_mean = pd.Series(np.nan, index=coef_df.index)
+
+        diff = coef_df[coef] - other_mean
+        diff = diff.where(coef_df[coef].notna() & other_mean.notna(), 0.0)
         diff_aligned = diff.reindex(corrected.columns).fillna(0.0)
         mask_rows = corrected.index.astype(str).str.contains(tag, na=False)
         if mask_rows.any():
