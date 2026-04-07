@@ -563,6 +563,141 @@ def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation', mi
     return result
 
 
+def feature_cut_smooth_min(pcadf, cutoff=None, plot=True):
+    """Select features whose NaN count is at or below the smoothed-minimum cutoff.
+
+    For each feature (column) of *pcadf* computes the per-NaN-count maximum
+    variance, smooths it with a Gaussian filter, and identifies the NaN count
+    at the smoothed minimum.  Features with NaN count <= that threshold are
+    returned as *proteins_to_keep*.
+
+    Parameters
+    ----------
+    pcadf : pd.DataFrame
+        Samples × features matrix (rows = samples, columns = proteins/features).
+    cutoff : float, optional
+        The maximum allowed NaN count for a feature to be selected. If None (default), the smoothed minimum is used.
+    plot : bool, optional
+        If True (default), display the 2-D variance/NaN-count heatmap with
+        marginal histograms and the smoothed max-variance overlay.
+
+    Returns
+    -------
+    proteins_to_keep : pd.Index
+        Column labels of features whose NaN count is <= the cutoff.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LogNorm
+    from scipy.ndimage import gaussian_filter1d
+
+    variances = pcadf.var(axis=0, skipna=True)
+    nan_counts = pcadf.isna().sum(axis=0)
+
+    mask = variances.notnull() & np.isfinite(variances)
+    variances = variances[mask]
+    nan_counts = nan_counts[mask]
+
+    x = nan_counts.values
+    y = variances.values
+
+    # --- determine smoothed-minimum cutoff -----------------------------------
+    if len(x) > 0 and len(y) > 0:
+        if np.issubdtype(x.dtype, np.integer):
+            bins_x = np.arange(x.min(), x.max() + 2) - 0.5
+        else:
+            bins_x = np.linspace(np.nanmin(x), np.nanmax(x), min(50, len(x)) + 1)
+        bins_y = np.linspace(np.nanmin(y), np.nanmax(y), min(50, len(y)) + 1)
+
+        df_xy = pd.DataFrame({'nan_count': x, 'variance': y})
+        if np.issubdtype(df_xy['nan_count'].dtype, np.integer):
+            maxs = df_xy.groupby('nan_count')['variance'].max().sort_index()
+            xs_max = maxs.index.values
+            ys_max = maxs.values
+        else:
+            df_xy['bin'] = pd.cut(df_xy['nan_count'], bins=bins_x, include_lowest=True)
+            maxs = df_xy.groupby('bin')['variance'].max()
+            xs_max = np.array([iv.mid for iv in maxs.index.astype('interval')])
+            ys_max = maxs.values
+
+        ys_smooth = gaussian_filter1d(ys_max.astype(float), sigma=10)
+        idx_min = int(np.nanargmin(ys_smooth))
+        x_min = xs_max[idx_min]
+    else:
+        x_min = 0
+        bins_x = bins_y = np.array([])
+        xs_max = ys_max = ys_smooth = np.array([])
+
+    # --- optional plot -------------------------------------------------------
+    if plot:
+        fig = plt.figure(figsize=(8, 6))
+        gs = fig.add_gridspec(2, 2, width_ratios=(4, 1), height_ratios=(1, 4),
+                              wspace=0.05, hspace=0.05)
+        ax_scatter = fig.add_subplot(gs[1, 0])
+        ax_histx   = fig.add_subplot(gs[0, 0], sharex=ax_scatter)
+        ax_histy   = fig.add_subplot(gs[1, 1], sharey=ax_scatter)
+
+        if len(x) > 0 and len(y) > 0:
+            H, xedges, yedges = np.histogram2d(x, y, bins=[bins_x, bins_y])
+            H_mask = np.ma.masked_where(H == 0, H)
+            vmin = H[H > 0].min() if (H > 0).any() else 1
+            pcm = ax_scatter.pcolormesh(xedges, yedges, H_mask.T, cmap='viridis',
+                                        norm=LogNorm(vmin=vmin, vmax=H.max()),
+                                        shading='auto')
+            cax = fig.add_axes([0.92, 0.15, 0.02, 0.7])
+            cb = fig.colorbar(pcm, cax=cax)
+            cb.set_label('Counts (log scale)')
+            ax_scatter.set_xlim(xedges[0], xedges[-1])
+            ax_scatter.set_ylim(yedges[0], yedges[-1])
+
+            # mean variance overlay
+            if np.issubdtype(df_xy['nan_count'].dtype, np.integer):
+                med = df_xy.groupby('nan_count')['variance'].mean().sort_index()
+                ax_scatter.plot(med.index.values, med.values, color='red',
+                                marker='o', lw=2, ms=4, label='Mean variance')
+            else:
+                df_xy['bin'] = pd.cut(df_xy['nan_count'], bins=bins_x, include_lowest=True)
+                med = df_xy.groupby('bin')['variance'].mean()
+                centers = [iv.mid for iv in med.index.astype('interval')]
+                ax_scatter.plot(centers, med.values, color='red',
+                                marker='o', lw=2, ms=4, label='Mean variance')
+
+            # smoothed max variance overlay + cutoff line
+            ax_scatter.plot(xs_max, ys_smooth, color='orange', marker='.', lw=2,
+                            ms=4, label='Smoothed max variance')
+            ax_scatter.axvline(x_min, color='black', linestyle=':', linewidth=1.5)
+            y_text = yedges[-1]
+            ax_scatter.text(x_min, y_text * 0.95, f'x={x_min:.2f}',
+                            color='black', ha='left', va='top', fontsize=8,
+                            bbox=dict(facecolor='white', alpha=0.6, edgecolor='none'))
+            ax_scatter.legend(loc='upper right', fontsize=8)
+
+            ax_histx.hist(x, bins=xedges, color='gray', edgecolor='black')
+            ax_histx.set_xlim(ax_scatter.get_xlim())
+            ax_histy.hist(y, bins=yedges, orientation='horizontal',
+                          color='gray', edgecolor='black')
+            ax_histy.set_ylim(ax_scatter.get_ylim())
+
+        ax_scatter.set_xlabel('Number of NaNs (per feature)')
+        ax_scatter.set_ylabel('Variance (skip NaNs)')
+        ax_scatter.grid(True)
+        ax_histx.tick_params(labelbottom=False, labelleft=False)
+        ax_histx.set_ylabel('Count')
+        ax_histy.tick_params(labelleft=False, labelbottom=False)
+        ax_histy.set_xlabel('Count')
+        plt.tight_layout()
+        plt.show()
+
+    # --- filter --------------------------------------------------------------
+    if cutoff is not None:
+        keep_mask = nan_counts <= cutoff
+    else:
+        keep_mask = nan_counts <= x_min
+    proteins_to_keep = nan_counts[keep_mask].index
+    print(f'NaN threshold (smoothed variance minimum): {x_min}')
+    print(f'Keeping {keep_mask.sum()} / {len(keep_mask)} features')
+    return proteins_to_keep
+
+
 # Read imputed data
 def read_imputed(path, index_col=0):
     """Read a previously saved imputed CSV."""

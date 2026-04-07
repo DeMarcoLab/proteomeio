@@ -25,6 +25,7 @@ from .processing import (
     harmony_correct,
     iterative_impute,
     knn_impute,
+    feature_cut_smooth_min,
     read_imputed,
     run_limma,
     run_limma_multicond,
@@ -63,8 +64,8 @@ __all__ = [
     # processing
     'fromreport', 'cleanreport', 'remove_contam_precursors', 'assign_metadata',
     'maxlfq_normalize', 'median_normalize', 'apply_normalization', 'build_pcadf', 
-    'filter_runs', 'split_by_group', 'harmony_correct', 'iterative_impute', 'read_imputed',
-    'knn_impute',
+    'filter_runs', 'split_by_group', 'harmony_correct', 'iterative_impute',
+    'knn_impute', 'feature_cut_smooth_min', 'read_imputed',
     'run_limma', 'run_limma_multicond', 'read_limma', 'limma_batch_correct',
     'go_enrichment', 'go_enrichment_clusterprofiler',
     # plotting
