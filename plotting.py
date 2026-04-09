@@ -254,7 +254,8 @@ def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
 
 # Std vs coef.cond (gene-wise scatter)
 def plot_std_vs_median(pca_bycondition, conditions,
-                       genes_interest=None, figsize=(10, 8)):
+                       genes_interest=None, figsize=(10, 8),
+                       color_by_missing=False):
     """Gene-wise scatter: within-condition std vs median for each condition.
 
     Parameters
@@ -265,6 +266,12 @@ def plot_std_vs_median(pca_bycondition, conditions,
         Two condition labels.
     genes_interest : dict or None
         ``{gene_name: protein_id}`` for labelling special points.
+    color_by_missing : bool or DataFrame
+        If False (default), points are colored by condition.
+        If True, points are colored by the number of non-missing runs
+        across all conditions combined (from ``pca_bycondition``).
+        If a DataFrame is passed, missingness is computed from that
+        DataFrame instead (like ``missingness_df`` in ``plot_pca_3d``).
     """
     from matplotlib.gridspec import GridSpec
 
@@ -281,33 +288,67 @@ def plot_std_vs_median(pca_bycondition, conditions,
                                 condition=cond, color=palette[ci]))
 
     rdf = pd.DataFrame(records)
+
+    # Compute per-protein non-missing count when requested
+    if color_by_missing is not False:
+        if isinstance(color_by_missing, pd.DataFrame):
+            miss_src = color_by_missing
+        else:
+            miss_src = pd.concat(list(pca_bycondition.values()), axis=0)
+        nonmissing_count = miss_src.notna().sum(axis=0)
+        rdf['nonmissing'] = rdf['gene'].map(nonmissing_count).fillna(0)
+
     fig = plt.figure(figsize=figsize)
     gs = GridSpec(2, 1, height_ratios=[4, 1], hspace=0.05)
     ax_scatter = fig.add_subplot(gs[0])
     ax_histx = fig.add_subplot(gs[1], sharex=ax_scatter)
 
-    for ci, cond in enumerate(conditions):
-        sub = rdf[rdf['condition'] == cond]
-        ax_scatter.scatter(sub['std'], sub['median'],
-                           alpha=0.6, color=palette[ci], label=cond)
+    if color_by_missing is not False:
+        sc_ = ax_scatter.scatter(rdf['std'], rdf['median'],
+                                 c=rdf['nonmissing'], cmap='viridis',
+                                 alpha=0.6)
+        fig.colorbar(sc_, ax=ax_scatter, label='# non-missing runs')
+    else:
+        for ci, cond in enumerate(conditions):
+            sub = rdf[rdf['condition'] == cond]
+            ax_scatter.scatter(sub['std'], sub['median'],
+                               alpha=0.6, color=palette[ci], label=cond)
 
     if genes_interest:
         gene_to_key = {v: k for k, v in genes_interest.items()}
         for _, row in rdf.iterrows():
             if row['gene'] in gene_to_key:
+                label_color = 'black' if color_by_missing is not False else row['color']
                 ax_scatter.text(row['std'], row['median'],
                                 gene_to_key[row['gene']],
                                 fontsize=10, fontweight='bold',
-                                color=row['color'], ha='right', va='bottom')
+                                color=label_color, ha='right', va='bottom')
 
     ax_scatter.set_ylabel('Median Quantity')
     ax_scatter.set_title('Gene-wise: Std vs Median')
-    ax_scatter.legend()
+    if color_by_missing is False:
+        ax_scatter.legend()
+
+    # Use shared bin edges so condition histograms are directly comparable.
+    std_all = rdf['std'].to_numpy(dtype=float)
+    std_all = std_all[np.isfinite(std_all)]
+    if std_all.size == 0:
+        hist_bins = 30
+    else:
+        std_min = float(std_all.min())
+        std_max = float(std_all.max())
+        if std_min == std_max:
+            eps = max(abs(std_min) * 0.01, 1e-6)
+            hist_bins = np.linspace(std_min - eps, std_max + eps, 31)
+        else:
+            hist_bins = np.linspace(std_min, std_max, 31)
 
     for ci, cond in enumerate(conditions):
         sub = rdf[rdf['condition'] == cond]
-        ax_histx.hist(sub['std'], bins=30, color=palette[ci],
-                      alpha=0.5, label=cond)
+        ax_histx.hist(sub['std'], bins=hist_bins, color=palette[ci],
+                      histtype='stepfilled', alpha=0.5, label=cond)
+        ax_histx.hist(sub['std'], bins=hist_bins, color=palette[ci],
+                      histtype='step', linewidth=1.2)
     ax_histx.set_ylabel('Count')
     ax_histx.set_xlabel('Standard Deviation')
     plt.setp(ax_scatter.get_xticklabels(), visible=False)
