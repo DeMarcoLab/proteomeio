@@ -759,6 +759,114 @@ def run_limma(pcadf, output_tsv, condition_pattern, batches,
     return read_limma(output_tsv, coef_renames=coef_renames, drop_rows=['X'])
 
 
+def run_limma_with_cov(pcadf, output_tsv, condition_pattern, batches,
+                       extra_covariates, input_path=None, cov_path=None,
+                       rscript='Rscript'):
+    """Run limma with additional numeric covariates in the design matrix.
+
+    Like :func:`run_limma` but also includes one or more continuous covariates
+    (e.g. per-run missingness fraction) alongside the batch indicators.
+
+    Parameters
+    ----------
+    pcadf : DataFrame or str
+        Run × Protein matrix (or path to CSV).
+    output_tsv : str
+        Path for the output limma results table.
+    condition_pattern : str
+        Substring identifying "condition A" runs.
+    batches : list[str]
+        Batch name substrings (binary indicators via grepl).
+    extra_covariates : DataFrame or Series
+        Per-run numeric covariates, indexed by run ID.  A Series is treated as
+        a single covariate; use ``name`` attribute or ``columns`` for naming.
+    input_path : str or None
+        Where to write the temporary input CSV.
+    cov_path : str or None
+        Where to write the temporary covariates CSV.
+    rscript : str
+        Path to ``Rscript`` executable.
+
+    Returns
+    -------
+    limma_df : DataFrame
+        Limma results with columns renamed: ``Coef.x1`` → ``Coef.cond``,
+        ``Coef.x2..`` → batch names, then covariate names.
+    """
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    r_script_path = os.path.join(_pkg_dir, 'limma_cov.r')
+
+    if isinstance(extra_covariates, pd.Series):
+        extra_covariates = extra_covariates.to_frame()
+
+    if isinstance(pcadf, str):
+        csv_path = pcadf
+    else:
+        out_dir = os.path.dirname(output_tsv) or os.getcwd()
+        csv_path = input_path or os.path.join(out_dir, 'limma_cov_input.csv')
+        pcadf.to_csv(csv_path)
+
+    out_dir = os.path.dirname(output_tsv) or os.getcwd()
+    cov_csv = cov_path or os.path.join(out_dir, 'limma_cov_covariates.csv')
+    extra_covariates.to_csv(cov_csv)
+
+    cmd = [rscript, r_script_path, csv_path, output_tsv,
+           condition_pattern, cov_csv] + list(batches)
+    print(f'Running: {" ".join(cmd)}')
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    print(result.stdout)
+    if result.returncode != 0:
+        print(result.stderr)
+        raise RuntimeError(f'Limma (cov) failed (exit {result.returncode})')
+
+    coef_renames = {'Coef.x1': 'Coef.cond', 'P.value.x1': 'P.value.cond'}
+    for i, b in enumerate(batches, start=2):
+        coef_renames[f'Coef.x{i}'] = f'Coef.{b}'
+        coef_renames[f'P.value.x{i}'] = f'P.value.{b}'
+    offset = len(batches) + 2
+    for i, cn in enumerate(extra_covariates.columns, start=offset):
+        coef_renames[f'Coef.x{i}'] = f'Coef.{cn}'
+        coef_renames[f'P.value.x{i}'] = f'P.value.{cn}'
+
+    return read_limma(output_tsv, coef_renames=coef_renames, drop_rows=['X'])
+
+
+def limma_covariate_correct(data, limma_df, covariate_series, coef_col):
+    """Subtract a continuous covariate's contribution from each run.
+
+    For each run *r* and protein *p*:
+    ``corrected[r, p] = data[r, p] - covariate[r] * limma_coef[p]``
+
+    Parameters
+    ----------
+    data : DataFrame
+        Run × Protein matrix to correct.
+    limma_df : DataFrame
+        Limma result containing *coef_col*.
+    covariate_series : Series
+        Per-run covariate values, indexed by run ID (must align with
+        ``data.index``).
+    coef_col : str
+        Column in *limma_df* holding the per-protein covariate coefficient.
+
+    Returns
+    -------
+    DataFrame
+        Corrected copy of *data*.
+    """
+    if coef_col not in limma_df.columns:
+        raise KeyError(f"'{coef_col}' not found in limma_df columns: {list(limma_df.columns)}")
+
+    coefs = limma_df[coef_col].reindex(data.columns).fillna(0.0)
+    cov_aligned = covariate_series.reindex(data.index).fillna(0.0)
+
+    # outer product: runs × proteins  →  subtract
+    correction = np.outer(cov_aligned.values, coefs.values)
+    corrected = data.copy()
+    corrected.values[:] = data.values - correction
+    return corrected
+
+
 # Read existing limma results
 def read_limma(path, coef_renames=None, exclude_proteins=None,
                drop_rows=None, sep='\t', index_col=0):

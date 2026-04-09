@@ -90,7 +90,8 @@ def plot_quan_boxplots(df, quan_cols=None, figsize=(15, 30)):
 
 # PCA colored by batch and condition
 def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
-                colors=None, color_df=None, n_components=3, figsize=(15, 15)):
+                colors=None, color_df=None, missingness_df=None,
+                n_components=3, figsize=(15, 15), title=None):
     """Three-panel 3-D PCA: batch/condition, mean expression, missingness.
 
     Parameters
@@ -105,23 +106,32 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
     colors : dict or None
         ``{'batch|condition': color}`` mapping.
     color_df : DataFrame or None
-        Optional alternative DataFrame (same shape/index/columns as ``pcadf``)
-        used to compute the "# Nonzero" values for the third subplot. When
-        provided, nonzero counts are taken from this dataframe instead of
-        ``pcadf``.
+        Deprecated alias for ``missingness_df``.
+    missingness_df : DataFrame or None
+        Alternative DataFrame used to compute the "# Nonzero" values for the
+        third subplot (e.g. pass the original non-imputed ``pcadf`` when
+        plotting imputed data so missingness is meaningful).  When omitted,
+        nonzero counts are taken from ``pcadf`` itself.
+    title : str or None
+        Optional super-title for the figure.
     """
+    # missingness_df takes precedence; color_df kept for backwards compat
+    _miss_src = missingness_df if missingness_df is not None else color_df
+
     zerodf = pcadf.fillna(0)
     pca = PCA(n_components=n_components).fit(zerodf)
     X = pca.transform(zerodf)
 
     mean_quan = pcadf.apply(lambda row: np.nanmean(row.values), axis=1).tolist()
-    if color_df is not None:
-        run_missingness = color_df.notna().sum(axis=1)
+    if _miss_src is not None:
+        run_missingness = _miss_src.notna().sum(axis=1)
     else:
         run_missingness = pcadf.notna().sum(axis=1)
 
     fig, axs = plt.subplots(1, 3, figsize=figsize,
                              subplot_kw={'projection': '3d'})
+    if title:
+        fig.suptitle(title, fontsize=11)
     labels_list = [None, mean_quan, run_missingness]
     titles = ['Batch|Condition', 'Mean expression', '# Nonzero']
 
@@ -156,7 +166,8 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
 # Volcano plot
 def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
                  highlight=None, pcadf=None, xlim=(-4, 4), ylim=(-1, 25),
-                 figsize=(8, 6), ax=None, title='Volcano plot'):
+                 figsize=(8, 6), ax=None, title='Volcano plot',
+                 adjust_text=True):
     """Volcano plot from limma results.
 
     Parameters
@@ -171,8 +182,11 @@ def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
         Axes to draw on. If None, a new figure is created.
     title : str
         Subplot title.
+    adjust_text : bool
+        If True (default), use adjustText to repel labels. Labels are
+        always clamped to xlim/ylim regardless of this setting.
     """
-    from adjustText import adjust_text
+    from adjustText import adjust_text as _adjust_text
     import matplotlib.colors as mcolors
     import matplotlib.cm as cm
 
@@ -200,12 +214,33 @@ def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
         hl_mask = limma_df.index.isin(highlight)
         ax.scatter(x[hl_mask], y[hl_mask], c='red', zorder=5,
                    label='highlighted')
+        # Fix limits before placing/adjusting labels so coordinates are
+        # interpreted in the final visible range, not the auto-scaled range.
+        ax.set_xlim(*xlim)
+        ax.set_ylim(*ylim)
         texts = []
         for idx in limma_df.index[hl_mask]:
-            texts.append(ax.annotate(
-                str(idx), (x[idx], y[idx]), color='red', fontsize=9))
-        adjust_text(texts, ax=ax,
-                    arrowprops=dict(arrowstyle='-', color='gray', lw=0.5))
+            xv = x.loc[idx]
+            yv = y.loc[idx]
+            # .loc returns a Series when the index is non-unique; take first scalar
+            if hasattr(xv, '__len__'):
+                xv = float(xv.iloc[0])
+            if hasattr(yv, '__len__'):
+                yv = float(yv.iloc[0])
+            # Clamp initial position to visible region
+            xv = float(np.clip(xv, xlim[0], xlim[1]))
+            yv = float(np.clip(yv, ylim[0], ylim[1]))
+            texts.append(ax.text(xv, yv, str(idx), color='red', fontsize=9))
+        if adjust_text:
+            _adjust_text(texts, ax=ax,
+                         arrowprops=dict(arrowstyle='-', color='gray', lw=0.5))
+            # Clamp again after adjustment in case labels drifted outside limits
+            for t in texts:
+                tx, ty = t.get_position()
+                t.set_position((
+                    float(np.clip(tx, xlim[0], xlim[1])),
+                    float(np.clip(ty, ylim[0], ylim[1])),
+                ))
 
     ax.set_xlim(*xlim)
     ax.set_ylim(*ylim)
