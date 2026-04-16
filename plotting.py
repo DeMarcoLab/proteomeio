@@ -124,7 +124,7 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
 
     mean_quan = pcadf.apply(lambda row: np.nanmean(row.values), axis=1).tolist()
     if _miss_src is not None:
-        run_missingness = _miss_src.notna().sum(axis=1)
+        run_missingness = _miss_src.notna().sum(axis=1).reindex(zerodf.index).fillna(0)
     else:
         run_missingness = pcadf.notna().sum(axis=1)
 
@@ -142,8 +142,7 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
                     key = f'{batch}|{condition}'
                     if key not in colors:
                         continue
-                    mask = (pcadf.index.to_series().str.contains(batch) &
-                            pcadf.index.to_series().str.contains(condition))
+                    mask = pcadf.index.to_series().str.contains(key, regex=False)
                     subX = X[mask.values]
                     if len(subX) == 0:
                         continue
@@ -289,24 +288,34 @@ def plot_std_vs_median(pca_bycondition, conditions,
 
     rdf = pd.DataFrame(records)
 
+    rdf = rdf.reset_index(drop=True)
+
     # Compute per-protein non-missing count when requested
+    nonmissing_vals = None
     if color_by_missing is not False:
         if isinstance(color_by_missing, pd.DataFrame):
             miss_src = color_by_missing
         else:
             miss_src = pd.concat(list(pca_bycondition.values()), axis=0)
-        nonmissing_count = miss_src.notna().sum(axis=0)
-        rdf['nonmissing'] = rdf['gene'].map(nonmissing_count).fillna(0)
+        # Build a plain dict for lookup so length is guaranteed to match rdf
+        _count_series = miss_src.notna().sum(axis=0)
+        _count_dict = {}
+        for k, v in zip(_count_series.index, _count_series.values):
+            _count_dict[k] = float(v)
+        nonmissing_vals = np.array(
+            [_count_dict.get(g, 0.0) for g in rdf['gene']], dtype=float
+        )
 
     fig = plt.figure(figsize=figsize)
     gs = GridSpec(2, 1, height_ratios=[4, 1], hspace=0.05)
     ax_scatter = fig.add_subplot(gs[0])
     ax_histx = fig.add_subplot(gs[1], sharex=ax_scatter)
 
-    if color_by_missing is not False:
-        sc_ = ax_scatter.scatter(rdf['std'], rdf['median'],
-                                 c=rdf['nonmissing'], cmap='viridis',
-                                 alpha=0.6)
+    if nonmissing_vals is not None:
+        sc_ = ax_scatter.scatter(
+            rdf['std'].to_numpy(), rdf['median'].to_numpy(),
+            c=nonmissing_vals, cmap='viridis', alpha=0.6,
+        )
         fig.colorbar(sc_, ax=ax_scatter, label='# non-missing runs')
     else:
         for ci, cond in enumerate(conditions):

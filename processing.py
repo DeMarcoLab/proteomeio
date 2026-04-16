@@ -867,6 +867,94 @@ def limma_covariate_correct(data, limma_df, covariate_series, coef_col):
     return corrected
 
 
+def run_limma_multicond_cov(pcadf, output_tsv, conditions, reference_condition,
+                            extra_covariates, condition_patterns=None,
+                            input_path=None, cov_path=None, rscript='Rscript'):
+    """Multicondition limma with a reference level and continuous covariates.
+
+    Builds a design matrix with one binary indicator per non-reference
+    condition plus the supplied continuous covariates.  The result contains
+    per-protein coefficients named ``Coef.<cond>`` for each condition and
+    ``Coef.<covariate>`` for each covariate.
+
+    Parameters
+    ----------
+    pcadf : DataFrame
+        Run × Protein matrix.
+    output_tsv : str
+        Path for the output limma results TSV.
+    conditions : list[str]
+        Non-reference condition labels in desired order.  These become the
+        output column names (``Coef.<label>``).
+    reference_condition : str
+        Reference condition label (passed to R for logging/validation).
+    extra_covariates : DataFrame or Series
+        Per-run numeric covariates indexed by run ID.
+    condition_patterns : list[str] or None
+        Grep patterns used by R to identify each condition's runs.  Must
+        be the same length as *conditions* and in the same order.  If
+        omitted, *conditions* are used as patterns directly.
+
+        Use this when condition names are ambiguous substrings of run IDs.
+        For example, if the RunID format embeds a ``Batch_Condition`` token
+        (e.g. ``run_name-all|Combo``), pass ``condition_patterns=['all|AGX51',
+        'all|VITE', 'all|Combo']`` so each pattern uniquely identifies one
+        condition without overlapping others.
+    input_path, cov_path : str or None
+        Paths for temporary CSV files.
+    rscript : str
+        Path to the ``Rscript`` executable.
+
+    Returns
+    -------
+    DataFrame
+        Limma results with columns renamed:
+        ``Coef.x1`` → ``Coef.<conditions[0]>``, …, then covariate names.
+    """
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    r_script_path = os.path.join(_pkg_dir, 'limma_multicond_cov.r')
+
+    if isinstance(extra_covariates, pd.Series):
+        extra_covariates = extra_covariates.to_frame()
+
+    out_dir = os.path.dirname(output_tsv) or os.getcwd()
+    os.makedirs(out_dir, exist_ok=True)
+
+    if isinstance(pcadf, str):
+        csv_path = pcadf
+    else:
+        csv_path = input_path or os.path.join(out_dir, 'limma_multicond_cov_input.csv')
+        pcadf.to_csv(csv_path)
+
+    cov_csv = cov_path or os.path.join(out_dir, 'limma_multicond_cov_covariates.csv')
+    extra_covariates.to_csv(cov_csv)
+
+    # Use explicit patterns if provided, otherwise fall back to condition labels
+    patterns = list(condition_patterns) if condition_patterns is not None else list(conditions)
+
+    cmd = ([rscript, r_script_path, csv_path, output_tsv,
+            reference_condition, cov_csv]
+           + patterns)
+    print(f'Running: {" ".join(cmd)}')
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    print(result.stdout)
+    if result.returncode != 0:
+        print(result.stderr)
+        raise RuntimeError(f'Limma multicond_cov failed (exit {result.returncode})')
+
+    # write.fit names columns after design-matrix row names, i.e. Coef.<pattern>.
+    # Rename Coef.<pattern> → Coef.<label> so callers use short condition names.
+    coef_renames = {}
+    for pattern, cond in zip(patterns, conditions):
+        coef_renames[f'Coef.{pattern}'] = f'Coef.{cond}'
+        coef_renames[f'P.value.{pattern}'] = f'P.value.{cond}'
+        coef_renames[f't.{pattern}'] = f't.{cond}'
+    for cn in extra_covariates.columns:
+        coef_renames[f'Coef.{cn}'] = f'Coef.{cn}'     # already correct; no-op
+
+    return read_limma(output_tsv, coef_renames=coef_renames, drop_rows=['X'])
+
+
 # Read existing limma results
 def read_limma(path, coef_renames=None, exclude_proteins=None,
                drop_rows=None, sep='\t', index_col=0):
