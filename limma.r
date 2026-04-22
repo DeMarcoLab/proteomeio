@@ -21,14 +21,14 @@
 # Output: limma write.fit TSV with coefficients and p-values.
 
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) < 4) {
-    stop("Usage: Rscript limma.r <input_csv> <output_tsv> <condition_pattern> <batch1> [batch2] ...")
+if (length(args) < 3) {
+    stop("Usage: Rscript limma.r <input_csv> <output_tsv> <condition_pattern> [batch1] [batch2] ...")
 }
 
 input_csv         <- args[1]
 output_tsv        <- args[2]
 condition_pattern <- args[3]
-batches           <- args[4:length(args)]
+batches           <- if (length(args) >= 4) args[4:length(args)] else character(0)
 
 # ---- Load libraries ----
 for (pkg in c("limma", "edgeR")) {

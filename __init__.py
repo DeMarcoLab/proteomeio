@@ -30,7 +30,7 @@ from .processing import (
     run_limma,
     run_limma_with_cov,
     limma_covariate_correct,
-    run_limma_multicond,
+    run_limma_multicond_cov, run_limma_multicond,
     read_limma,
     limma_batch_correct,
     go_enrichment,
