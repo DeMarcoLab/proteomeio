@@ -62,15 +62,19 @@ from .impute_plots import (
     plot_runs_per_protein,
 )
 
+from .process import run_pipeline
+
 __all__ = [
     # processing
     'fromreport', 'cleanreport', 'remove_contam_precursors', 'assign_metadata',
-    'maxlfq_normalize', 'median_normalize', 'apply_normalization', 'build_pcadf', 
+    'maxlfq_normalize', 'median_normalize', 'apply_normalization', 'build_pcadf',
     'filter_runs', 'split_by_group', 'harmony_correct', 'iterative_impute',
     'knn_impute', 'feature_cut_smooth_min', 'read_imputed',
     'run_limma', 'run_limma_with_cov', 'limma_covariate_correct',
-    'run_limma_multicond', 'read_limma', 'limma_batch_correct',
-    'go_enrichment', 'go_enrichment_clusterprofiler',
+    'run_limma_multicond', 'run_limma_multicond_cov', 'read_limma',
+    'limma_batch_correct', 'go_enrichment', 'go_enrichment_clusterprofiler',
+    # pipeline
+    'run_pipeline',
     # plotting
     'plot_pg_counts', 'plot_pg_hist', 'plot_quan_boxplots', 'plot_pca_3d',
     'plot_volcano', 'plot_std_vs_median', 'leiden_sweep',
