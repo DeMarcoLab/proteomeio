@@ -21,9 +21,8 @@ try:
         fromreport, cleanreport, remove_contam_precursors, assign_metadata,
         build_pcadf, filter_runs, maxlfq_normalize, median_normalize,
         apply_normalization, split_by_group, iterative_impute, knn_impute,
-        feature_cut_smooth_min, run_limma, run_limma_with_cov,
-        run_limma_multicond, run_limma_multicond_cov,
-        limma_batch_correct, limma_covariate_correct,
+        feature_cut_smooth_min, run_limma_multicond_cov,
+        limma_covariate_correct,
         go_enrichment, go_enrichment_clusterprofiler,
     )
     from .plotting import (
@@ -38,9 +37,8 @@ except ImportError:
         fromreport, cleanreport, remove_contam_precursors, assign_metadata,
         build_pcadf, filter_runs, maxlfq_normalize, median_normalize,
         apply_normalization, split_by_group, iterative_impute, knn_impute,
-        feature_cut_smooth_min, run_limma, run_limma_with_cov,
-        run_limma_multicond, run_limma_multicond_cov,
-        limma_batch_correct, limma_covariate_correct,
+        feature_cut_smooth_min, run_limma_multicond_cov,
+        limma_covariate_correct,
         go_enrichment, go_enrichment_clusterprofiler,
     )
     from proteomeio.plotting import (  # type: ignore[no-redef]
@@ -140,6 +138,8 @@ def run_pipeline(
     report_path: str,
     output_dir: str,
     *,
+    # Explicit per-run metadata (overrides substring matching when provided)
+    run_metadata: Union[dict, pd.DataFrame, None] = None,
     # Metadata via index substrings — dicts of {run_name_substring: label}.
     # Longer substrings matched first to handle overlapping names.
     # batch_substrings=None → single 'all' batch, no batch term in limma.
@@ -162,6 +162,7 @@ def run_pipeline(
     go_ontology: str = 'BP',
     # Limma
     missingness_covariate: bool = True,
+    dea_vs_mean: bool = False,
     # QC
     min_proteins_per_run: int = 2000,
     # DE / GO thresholds
@@ -176,11 +177,18 @@ def run_pipeline(
         Path to DIA-NN report (.parquet or .tsv).
     output_dir : str
         Root output directory; plots/ and tables/ subdirs are created.
+    run_metadata : dict or DataFrame or None
+        Explicit per-run metadata, bypassing substring matching.
+        Dict form: ``{run_name: {'batch': ..., 'condition': ...}}``.
+        DataFrame form: columns ``run``, ``batch``, ``condition`` (case-insensitive headers).
+        When provided, ``batch_substrings`` and ``condition_substrings`` are ignored.
     batch_substrings : dict or None
         ``{run_name_substring: batch_label}``. Longer substrings matched first.
         ``None`` → single batch 'all', no batch correction term.
+        Ignored when ``run_metadata`` is provided.
     condition_substrings : dict or None
-        ``{run_name_substring: condition_label}``. Required for DEA.
+        ``{run_name_substring: condition_label}``. Required for DEA unless ``run_metadata`` is provided.
+        Ignored when ``run_metadata`` is provided.
     reference_condition : str or None
         Reference condition for limma DEA. Required for DEA.
     contam_keywords : list or None
@@ -211,6 +219,11 @@ def run_pipeline(
         GO ontology for clusterProfiler: ``'BP'``, ``'CC'``, ``'MF'``, ``'ALL'``.
     missingness_covariate : bool
         Add per-run global missingness as a continuous covariate in limma.
+    dea_vs_mean : bool
+        ``False`` (default): all unique pairwise comparisons; keys ``'{cond}_vs_{ref}'``.
+        When ``reference_condition`` is also given, only comparisons against that
+        reference are computed (backwards-compatible single-reference mode).
+        ``True``: each condition vs mean of all others; keys ``'{cond}_vs_others'``.
     min_proteins_per_run : int
         Minimum protein groups per run; runs below threshold are removed.
     pval_thresh : float
@@ -242,39 +255,60 @@ def run_pipeline(
         clean = remove_contam_precursors(clean)
 
     # ------------------------------------------------------------------
-    # 2. Assign metadata from index substrings
+    # 2. Assign metadata
     # ------------------------------------------------------------------
     print('[2/11] Assigning metadata...')
     runs = clean['Run'].unique()
 
-    batch_labels = (
-        _match_substrings(runs, batch_substrings)
-        if batch_substrings is not None
-        else {r: 'all' for r in runs}
-    )
-    unmatched = [r for r, v in batch_labels.items() if v is None]
-    if unmatched:
-        raise ValueError(f'No batch substring matched these runs: {unmatched[:5]}')
-
-    cond_labels = (
-        _match_substrings(runs, condition_substrings)
-        if condition_substrings is not None
-        else {r: 'unknown' for r in runs}
-    )
-    if condition_substrings is not None:
-        unmatched = [r for r, v in cond_labels.items() if v is None]
+    if run_metadata is not None:
+        if batch_substrings is not None or condition_substrings is not None:
+            print('  Warning: run_metadata provided; batch_substrings/condition_substrings ignored.')
+        # Normalise DataFrame column names so 'Run'/'run' both work
+        if isinstance(run_metadata, pd.DataFrame):
+            run_metadata = run_metadata.copy()
+            run_metadata.columns = [c.lower() for c in run_metadata.columns]
+        clean = assign_metadata(clean, run_metadata)
+        # Infer whether batches are meaningful (more than one distinct value)
+        _batches_assigned = clean['Batch'].dropna().unique().tolist()
+        single_batch = len(_batches_assigned) <= 1
+    else:
+        batch_labels = (
+            _match_substrings(runs, batch_substrings)
+            if batch_substrings is not None
+            else {r: 'all' for r in runs}
+        )
+        unmatched = [r for r, v in batch_labels.items() if v is None]
         if unmatched:
-            raise ValueError(f'No condition substring matched these runs: {unmatched[:5]}')
+            raise ValueError(f'No batch substring matched these runs: {unmatched[:5]}')
 
-    run_meta = {
-        run: {'batch': batch_labels[run], 'condition': cond_labels[run]}
-        for run in runs
-    }
-    clean = assign_metadata(clean, run_meta)
+        cond_labels = (
+            _match_substrings(runs, condition_substrings)
+            if condition_substrings is not None
+            else {r: 'unknown' for r in runs}
+        )
+        if condition_substrings is not None:
+            unmatched = [r for r, v in cond_labels.items() if v is None]
+            if unmatched:
+                raise ValueError(f'No condition substring matched these runs: {unmatched[:5]}')
+
+        run_meta = {
+            run: {'batch': batch_labels[run], 'condition': cond_labels[run]}
+            for run in runs
+        }
+        clean = assign_metadata(clean, run_meta)
+        single_batch = batch_substrings is None or (
+            len(clean['Batch'].dropna().unique().tolist()) == 1
+            and clean['Batch'].dropna().unique().tolist()[0] == 'all'
+        )
+
+    # Validate: no unassigned runs
+    unassigned = clean.loc[clean['Batch'].isna(), 'Run'].unique().tolist()
+    if unassigned:
+        raise ValueError(f'Runs with no batch assignment: {unassigned[:5]}')
 
     batches    = sorted(clean['Batch'].dropna().unique().tolist())
     conditions = sorted(clean['Condition'].dropna().unique().tolist())
-    single_batch  = batch_substrings is None or (len(batches) == 1 and batches[0] == 'all')
+    # single_batch already set above
     limma_batches = [] if single_batch else batches
     print(f'  Batches: {batches}')
     print(f'  Conditions: {conditions}')
@@ -365,22 +399,15 @@ def run_pipeline(
             print(f'  Pre-correction PCA failed: {exc}')
 
     # ------------------------------------------------------------------
-    # 7-9: DEA requires reference_condition and condition_substrings
+    # 7-9: DEA requires condition_substrings
     # ------------------------------------------------------------------
-    if reference_condition is None or condition_substrings is None:
-        print('[7-11/11] Skipping DEA/correction/volcano/GO (no reference_condition).')
+    if condition_substrings is None:
+        print('[7-11/11] Skipping DEA/correction/volcano/GO (no conditions defined).')
         corrected    = imputed_fc.copy()
         limma_imputed  = None
         limma_noimpute = None
         go_results     = {}
     else:
-        non_ref = [c for c in conditions if c != reference_condition]
-        if not non_ref:
-            raise ValueError(
-                f'reference_condition={reference_condition!r} matches all '
-                f'conditions: {conditions}'
-            )
-
         # Per-run global missingness fraction (computed on pre-feature-cut pcadf)
         run_miss = (
             (pcadf.isna() | (pcadf == 0)).mean(axis=1).rename('global_missingness')
@@ -390,94 +417,100 @@ def run_pipeline(
         # 7. Limma (batch + missingness + DEA in one model)
         # ------------------------------------------------------------------
         print('[7/11] Running limma...')
-        tsv_imp = os.path.join(tables_dir, 'limma_imputed.tsv')
-        tsv_noi = os.path.join(tables_dir, 'limma_noimpute.tsv')
 
-        # Build extra_covariates DataFrame
-        extra_cov_frames = []
+        # Build extra_covariates: missingness + batches as binary columns
+        extra_cov_frames: list[pd.DataFrame] = []
         if missingness_covariate:
             extra_cov_frames.append(run_miss.reindex(imputed_fc.index).to_frame())
+        for b in limma_batches:
+            bvec = (
+                imputed_fc.index.to_series()
+                .str.contains(b, regex=False)
+                .astype(float)
+                .rename(b)
+            )
+            extra_cov_frames.append(bvec.to_frame())
+        # run_limma_multicond_cov requires at least one covariate
+        if not extra_cov_frames:
+            run_mean = imputed_fc.mean(axis=1).rename('run_mean')
+            extra_cov_frames.append(run_mean.to_frame())
+        extra_cov = pd.concat(extra_cov_frames, axis=1)
 
-        if len(non_ref) == 1:
-            # Pairwise: batches go into run_limma[_with_cov] as binary indicators
-            cond_pat = non_ref[0]
-            if extra_cov_frames:
-                extra_cov = extra_cov_frames[0]  # just missingness; batches handled natively
-                limma_imp_full = run_limma_with_cov(
-                    imputed_fc, tsv_imp, cond_pat, limma_batches, extra_cov
-                )
-                limma_noi_full = run_limma_with_cov(
-                    pcadf_fc, tsv_noi, cond_pat, limma_batches, extra_cov
-                )
-            else:
-                limma_imp_full = run_limma(
-                    imputed_fc, tsv_imp, cond_pat, limma_batches
-                )
-                limma_noi_full = run_limma(
-                    pcadf_fc, tsv_noi, cond_pat, limma_batches
-                )
-            # Wrap in per-condition dicts for uniform downstream handling
-            limma_imputed  = {non_ref[0]: limma_imp_full}
-            limma_noimpute = {non_ref[0]: limma_noi_full}
+        def _extract_cond(full_df: pd.DataFrame, cond: str) -> pd.DataFrame:
+            coef_c, pval_c = f'Coef.{cond}', f'P.value.{cond}'
+            keep = [c for c in full_df.columns
+                    if c in {coef_c, pval_c, 'adj.P.Val'} or c.startswith('Coef.')]
+            return full_df[keep].rename(columns={coef_c: 'Coef.cond', pval_c: 'P.value.cond'})
 
+        limma_imputed  = {}
+        limma_noimpute = {}
+        limma_imp_full_for_corr = None
+
+        if dea_vs_mean:
+            # Each condition vs mean of all others
+            for focal in conditions:
+                full_i = run_limma_multicond_cov(
+                    imputed_fc,
+                    os.path.join(tables_dir, f'limma_imputed_{focal}_vs_others.tsv'),
+                    conditions=[focal],
+                    reference_condition=f'non_{focal}',
+                    extra_covariates=extra_cov,
+                    condition_patterns=[f'|{focal}'],
+                )
+                full_n = run_limma_multicond_cov(
+                    pcadf_fc,
+                    os.path.join(tables_dir, f'limma_noimpute_{focal}_vs_others.tsv'),
+                    conditions=[focal],
+                    reference_condition=f'non_{focal}',
+                    extra_covariates=extra_cov,
+                    condition_patterns=[f'|{focal}'],
+                )
+                key = f'{focal}_vs_others'
+                limma_imputed[key]  = _extract_cond(full_i, focal)
+                limma_noimpute[key] = _extract_cond(full_n, focal)
+                if limma_imp_full_for_corr is None:
+                    limma_imp_full_for_corr = full_i
         else:
-            # Multicondition: encode batches as binary columns in extra_cov
-            if limma_batches:
-                for b in limma_batches:
-                    bvec = (
-                        imputed_fc.index.to_series()
-                        .str.contains(b, regex=False)
-                        .astype(float)
-                        .rename(b)
-                    )
-                    extra_cov_frames.append(bvec.to_frame())
-
-            cond_pats = [f'|{c}' for c in non_ref]
-
-            def _split_multicond(full_df: pd.DataFrame, conds: list) -> dict:
-                out = {}
-                for cond in conds:
-                    coef_c = f'Coef.{cond}'
-                    pval_c = f'P.value.{cond}'
-                    cols = [c for c in [coef_c, pval_c, 'adj.P.Val']
-                            if c in full_df.columns]
-                    sub = full_df[cols].rename(
-                        columns={coef_c: 'Coef.cond', pval_c: 'P.value.cond'}
-                    )
-                    out[cond] = sub
-                return out
-
-            if extra_cov_frames:
-                extra_cov = pd.concat(extra_cov_frames, axis=1)
-                limma_imp_full = run_limma_multicond_cov(
-                    imputed_fc, tsv_imp,
-                    conditions=non_ref,
-                    reference_condition=reference_condition,
-                    extra_covariates=extra_cov,
-                    condition_patterns=cond_pats,
-                )
-                limma_noi_full = run_limma_multicond_cov(
-                    pcadf_fc, tsv_noi,
-                    conditions=non_ref,
-                    reference_condition=reference_condition,
-                    extra_covariates=extra_cov,
-                    condition_patterns=cond_pats,
-                )
-                limma_imputed  = _split_multicond(limma_imp_full, non_ref)
-                limma_noimpute = _split_multicond(limma_noi_full, non_ref)
+            # All unique pairwise comparisons (or single-reference if given)
+            if reference_condition:
+                pairs = [(c, reference_condition)
+                         for c in conditions if c != reference_condition]
             else:
-                # No covariates: each condition vs mean of others
-                dir_imp = os.path.join(tables_dir, 'limma_multicond_imputed')
-                dir_noi = os.path.join(tables_dir, 'limma_multicond_noimpute')
-                limma_imputed  = run_limma_multicond(
-                    imputed_fc, dir_imp, non_ref, limma_batches
+                sorted_conds = sorted(conditions)
+                pairs = [
+                    (b, a)
+                    for i, a in enumerate(sorted_conds)
+                    for b in sorted_conds[i + 1:]
+                ]
+            # Group by ref to minimise limma calls
+            pairs_sorted = sorted(pairs, key=lambda x: x[1])
+            i = 0
+            while i < len(pairs_sorted):
+                ref = pairs_sorted[i][1]
+                focals = [f for f, r in pairs_sorted if r == ref]
+                full_i = run_limma_multicond_cov(
+                    imputed_fc,
+                    os.path.join(tables_dir, f'limma_imputed_vs_{ref}.tsv'),
+                    conditions=focals,
+                    reference_condition=ref,
+                    extra_covariates=extra_cov,
+                    condition_patterns=[f'|{c}' for c in focals],
                 )
-                limma_noimpute = run_limma_multicond(
-                    pcadf_fc,  dir_noi, non_ref, limma_batches
+                full_n = run_limma_multicond_cov(
+                    pcadf_fc,
+                    os.path.join(tables_dir, f'limma_noimpute_vs_{ref}.tsv'),
+                    conditions=focals,
+                    reference_condition=ref,
+                    extra_covariates=extra_cov,
+                    condition_patterns=[f'|{c}' for c in focals],
                 )
-                # run_limma_multicond already uses Coef.cond / P.value.cond
-                limma_imp_full = None
-                limma_noi_full = None
+                for focal in focals:
+                    key = f'{focal}_vs_{ref}'
+                    limma_imputed[key]  = _extract_cond(full_i, focal)
+                    limma_noimpute[key] = _extract_cond(full_n, focal)
+                if limma_imp_full_for_corr is None:
+                    limma_imp_full_for_corr = full_i
+                i += len(focals)
 
         # ------------------------------------------------------------------
         # 8. Batch / missingness correction (residuals from same limma run)
@@ -485,42 +518,28 @@ def run_pipeline(
         print('[8/11] Applying corrections...')
         corrected = imputed_fc.copy()
 
-        # Use the imputed full-DataFrame for computing corrections
-        full_for_corr = (
-            limma_imp_full if len(non_ref) > 1 or extra_cov_frames
-            else next(iter(limma_imputed.values()))
-        )
-
-        if full_for_corr is not None:
+        if limma_imp_full_for_corr is not None:
             miss_aligned = run_miss.reindex(corrected.index).fillna(0.0)
 
-            # Missingness covariate correction
-            if missingness_covariate and 'Coef.global_missingness' in full_for_corr.columns:
+            if missingness_covariate and 'Coef.global_missingness' in limma_imp_full_for_corr.columns:
                 corrected = limma_covariate_correct(
-                    corrected, full_for_corr,
+                    corrected, limma_imp_full_for_corr,
                     miss_aligned, coef_col='Coef.global_missingness'
                 )
 
-            # Batch correction
-            if limma_batches:
-                if len(non_ref) == 1:
-                    # Pairwise: limma_batch_correct handles Coef.{batch} columns
-                    corrected = limma_batch_correct(corrected, full_for_corr)
-                else:
-                    # Multicondition: batches were encoded as binary covariates
-                    for b in limma_batches:
-                        coef_col = f'Coef.{b}'
-                        if coef_col in full_for_corr.columns:
-                            bvec = (
-                                imputed_fc.index.to_series()
-                                .str.contains(b, regex=False)
-                                .astype(float)
-                                .reindex(corrected.index)
-                                .fillna(0.0)
-                            )
-                            corrected = limma_covariate_correct(
-                                corrected, full_for_corr, bvec, coef_col
-                            )
+            for b in limma_batches:
+                coef_col = f'Coef.{b}'
+                if coef_col in limma_imp_full_for_corr.columns:
+                    bvec = (
+                        imputed_fc.index.to_series()
+                        .str.contains(b, regex=False)
+                        .astype(float)
+                        .reindex(corrected.index)
+                        .fillna(0.0)
+                    )
+                    corrected = limma_covariate_correct(
+                        corrected, limma_imp_full_for_corr, bvec, coef_col
+                    )
 
         # Post-correction PCA
         try:
@@ -539,7 +558,7 @@ def run_pipeline(
         # 9. Volcano plots
         # ------------------------------------------------------------------
         print('[9/11] Volcano plots...')
-        for cond, ldf in limma_imputed.items():
+        for key, ldf in limma_imputed.items():
             if 'Coef.cond' not in ldf.columns:
                 continue
             try:
@@ -547,11 +566,11 @@ def run_pipeline(
                     ldf,
                     coef_col='Coef.cond',
                     pval_col='P.value.cond',
-                    title=f'{cond} vs {reference_condition}',
+                    title=key,
                 )
-                _save_fig(fig, os.path.join(plots_dir, f'volcano_{cond}.png'))
+                _save_fig(fig, os.path.join(plots_dir, f'volcano_{key}.png'))
             except Exception as exc:
-                print(f'  Volcano {cond} failed: {exc}')
+                print(f'  Volcano {key} failed: {exc}')
 
         # ------------------------------------------------------------------
         # 10. GO enrichment
@@ -561,7 +580,7 @@ def run_pipeline(
             print('[10/11] GO enrichment...')
             orgdb    = _ORGDB_MAP.get(go_organism, 'org.Hs.eg.db')
             universe = list(pcadf.columns)
-            for cond, ldf in limma_imputed.items():
+            for key, ldf in limma_imputed.items():
                 if 'Coef.cond' not in ldf.columns:
                     continue
                 try:
@@ -575,7 +594,7 @@ def run_pipeline(
                             orgdb=orgdb,
                             ont=go_ontology,
                             universe=universe,
-                            output_dir=os.path.join(tables_dir, f'go_{cond}'),
+                            output_dir=os.path.join(tables_dir, f'go_{key}'),
                         )
                     else:
                         up, down = go_enrichment(
@@ -586,20 +605,20 @@ def run_pipeline(
                             pval_thresh=pval_thresh,
                             organism=go_organism,
                         )
-                    go_results[cond] = (up, down)
+                    go_results[key] = (up, down)
                     if not up.empty:
                         up.to_csv(
-                            os.path.join(tables_dir, f'go_{cond}_up.tsv'),
+                            os.path.join(tables_dir, f'go_{key}_up.tsv'),
                             sep='\t', index=False,
                         )
                     if not down.empty:
                         down.to_csv(
-                            os.path.join(tables_dir, f'go_{cond}_down.tsv'),
+                            os.path.join(tables_dir, f'go_{key}_down.tsv'),
                             sep='\t', index=False,
                         )
-                    print(f'  {cond}: {len(up)} up, {len(down)} down GO terms')
+                    print(f'  {key}: {len(up)} up, {len(down)} down GO terms')
                 except Exception as exc:
-                    print(f'  GO {cond} failed: {exc}')
+                    print(f'  GO {key} failed: {exc}')
         else:
             print('[10/11] GO enrichment skipped.')
 
@@ -666,6 +685,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument('output_dir',  help='Output directory for plots and tables')
 
     # Metadata
+    p.add_argument('--metadata-csv', default=None, metavar='PATH',
+                   help='CSV with columns run,batch,condition (one row per run). '
+                        'Supersedes --batch/--condition substring flags.')
     p.add_argument('--batch', dest='batch', metavar='SUBSTR=LABEL',
                    action='append',
                    help='Batch substring mapping, e.g. --batch ms25dec31b=B1. '
@@ -707,6 +729,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # Limma / QC / GO thresholds
     p.add_argument('--no-missingness-covariate', dest='missingness_covariate',
                    action='store_false')
+    p.add_argument('--dea-vs-mean', dest='dea_vs_mean', action='store_true', default=False,
+                   help='Compare each condition to mean of all others (default: all pairwise).')
     p.set_defaults(missingness_covariate=True)
     p.add_argument('--min-proteins-per-run', type=int, default=2000)
     p.add_argument('--pval-thresh', type=float, default=0.01)
@@ -721,9 +745,15 @@ if __name__ == '__main__':
     parser = _build_parser()
     args = parser.parse_args()
 
+    _run_metadata = None
+    if args.metadata_csv:
+        _run_metadata = pd.read_csv(args.metadata_csv)
+        _run_metadata.columns = [c.lower() for c in _run_metadata.columns]
+
     results = run_pipeline(
         report_path=args.report_path,
         output_dir=args.output_dir,
+        run_metadata=_run_metadata,
         batch_substrings=_parse_kv(args.batch, 'batch'),
         condition_substrings=_parse_kv(args.condition, 'condition'),
         reference_condition=args.reference_condition,
@@ -740,6 +770,7 @@ if __name__ == '__main__':
         go_organism=args.go_organism,
         go_ontology=args.go_ontology,
         missingness_covariate=args.missingness_covariate,
+        dea_vs_mean=args.dea_vs_mean,
         min_proteins_per_run=args.min_proteins_per_run,
         pval_thresh=args.pval_thresh,
         fc_range=(args.fc_min, args.fc_max),
