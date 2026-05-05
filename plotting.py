@@ -22,13 +22,19 @@ import anndata
 def plot_pg_counts(fullprotdf, quan_col='PG.MaxLFQ', figsize=(15, 4)):
     """Bar chart of quantified protein-group counts per run."""
     counts = (
-        fullprotdf[fullprotdf[quan_col] > 0]
+        fullprotdf[fullprotdf[quan_col].notna() & (fullprotdf[quan_col] != 0)]
         .groupby(['Run', 'Batch_Condition', 'Batch'])
         .size()
         .reset_index(name='n_proteins')
     )
+    if counts.empty:
+        raise ValueError(
+            'plot_pg_counts: no quantified proteins found. '
+            'If run names contain a contaminant keyword (e.g. "HeLa"), '
+            'pass contam_keywords=[] to run_pipeline or fromreport.'
+        )
     sns.set(style='whitegrid')
-    plt.figure(figsize=figsize)
+    fig = plt.figure(figsize=figsize)
     plt.ylim(0, counts['n_proteins'].max() + 1000)
     sns.barplot(data=counts, x='Run', y='n_proteins', hue='Batch_Condition')
     plt.xlabel('Run')
@@ -36,7 +42,7 @@ def plot_pg_counts(fullprotdf, quan_col='PG.MaxLFQ', figsize=(15, 4)):
     plt.xticks(rotation=45, ha='right')
     plt.tight_layout()
     plt.show()
-    return counts
+    return fig, counts
 
 
 # Histogram of PG counts per batch
@@ -58,6 +64,7 @@ def plot_pg_hist(counts, figsize_per_batch=(6, 4)):
         ax.set_ylabel('Frequency')
     plt.tight_layout()
     plt.show()
+    return fig
 
 
 # Quan distribution by run
@@ -86,11 +93,13 @@ def plot_quan_boxplots(df, quan_cols=None, figsize=(15, 30)):
                     hue='Batch_Condition', ax=ax)
     plt.tight_layout()
     plt.show()
+    return fig
 
 
 # PCA colored by batch and condition
 def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
                 colors=None, color_df=None, missingness_df=None,
+                run_labels=None,
                 n_components=3, figsize=(15, 15), title=None):
     """Three-panel 3-D PCA: batch/condition, mean expression, missingness.
 
@@ -105,6 +114,10 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
         in each batch.
     colors : dict or None
         ``{'batch|condition': color}`` mapping.
+    run_labels : Series or None
+        Maps run ID (index of pcadf) to a label string (e.g. condition or
+        batch|condition).  When provided, panel 0 colors each run by its label
+        using a discrete categorical palette and a legend.
     color_df : DataFrame or None
         Deprecated alias for ``missingness_df``.
     missingness_df : DataFrame or None
@@ -136,20 +149,35 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
     titles = ['Batch|Condition', 'Mean expression', '# Nonzero']
 
     for j, ax in enumerate(axs):
-        if j == 0 and colors is not None:
-            for batch in batches:
-                for condition in conditions:
-                    key = f'{batch}|{condition}'
-                    if key not in colors:
-                        continue
-                    mask = pcadf.index.to_series().str.contains(key, regex=False)
+        if j == 0:
+            if colors is not None:
+                for batch in batches:
+                    for condition in conditions:
+                        key = f'{batch}|{condition}'
+                        if key not in colors:
+                            continue
+                        mask = pcadf.index.to_series().str.contains(key, regex=False)
+                        subX = X[mask.values]
+                        if len(subX) == 0:
+                            continue
+                        ax.plot(subX[:, 0], subX[:, 1], subX[:, 2],
+                                marker='o', linestyle='', color=colors[key],
+                                label=key)
+                ax.legend(bbox_to_anchor=(0., -0.5), loc='lower left')
+            elif run_labels is not None:
+                label_vals = run_labels.reindex(pcadf.index)
+                unique_labels = list(label_vals.dropna().unique())
+                palette = sns.color_palette('tab10', len(unique_labels))
+                for i, lbl in enumerate(unique_labels):
+                    mask = label_vals == lbl
                     subX = X[mask.values]
                     if len(subX) == 0:
                         continue
-                    ax.plot(subX[:, 0], subX[:, 1], subX[:, 2],
-                            marker='o', linestyle='', color=colors[key],
-                            label=key)
-            ax.legend(bbox_to_anchor=(0., -0.5), loc='lower left')
+                    ax.scatter(subX[:, 0], subX[:, 1], subX[:, 2],
+                               marker='o', color=palette[i], label=str(lbl))
+                ax.legend(bbox_to_anchor=(0., -0.5), loc='lower left')
+            else:
+                ax.scatter(X[:, 0], X[:, 1], X[:, 2], c='steelblue')
         else:
             scatter = ax.scatter(X[:, 0], X[:, 1], X[:, 2],
                                  c=labels_list[j], cmap='viridis')
@@ -159,7 +187,7 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
         ax.yaxis.set_ticklabels([])
         ax.zaxis.set_ticklabels([])
     plt.show()
-    return X, pca
+    return fig, X, pca
 
 
 # Volcano plot
@@ -249,6 +277,7 @@ def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
     ax.legend()
     if create_fig:
         plt.show()
+        return fig
 
 
 # Std vs coef.cond (gene-wise scatter)

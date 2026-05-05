@@ -163,11 +163,15 @@ def run_pipeline(
     # Limma
     missingness_covariate: bool = True,
     dea_vs_mean: bool = False,
+    dea_use_imputed: bool = False,
+    # Caching
+    recompute: bool = False,
     # QC
     min_proteins_per_run: int = 2000,
     # DE / GO thresholds
     pval_thresh: float = 0.01,
     fc_range: tuple = (1.0, 6.0),
+    rscript: str = 'Rscript',
 ) -> dict:
     """Run the standard proteomics pipeline on a DIA-NN report.
 
@@ -224,17 +228,31 @@ def run_pipeline(
         When ``reference_condition`` is also given, only comparisons against that
         reference are computed (backwards-compatible single-reference mode).
         ``True``: each condition vs mean of all others; keys ``'{cond}_vs_others'``.
+    dea_use_imputed : bool
+        ``False`` (default): volcano plots and GO enrichment use the non-imputed
+        limma results (``limma_noimpute``).
+        ``True``: use imputed limma results (``limma_imputed``).
+    recompute : bool
+        ``False`` (default): load normalized matrix and imputed matrix from CSV
+        cache in ``tables/`` if available, skipping those steps.
+        ``True``: always recompute normalization and imputation from raw data.
     min_proteins_per_run : int
         Minimum protein groups per run; runs below threshold are removed.
     pval_thresh : float
         P-value cutoff for DEA significance and GO gene selection.
     fc_range : tuple
         ``(min_abs_fc, max_abs_fc)`` window for selecting DE proteins.
+    rscript : str
+        Path to the ``Rscript`` executable used for limma and GO enrichment.
+        Defaults to ``'Rscript'`` (resolved via PATH). Pass an absolute path
+        (e.g. ``'/usr/local/bin/Rscript'``) if the conda-env R lacks packages
+        that are installed in a system R.
 
     Returns
     -------
     dict
-        Keys: ``pcadf``, ``imputed``, ``corrected``,
+        Keys: ``pcadf``, ``imputed``, ``corrected_imputed``, ``corrected_noimpute``,
+        ``corrected`` (alias for the default-use matrix),
         ``limma_imputed``, ``limma_noimpute``, ``go_results``.
         ``limma_imputed`` / ``limma_noimpute`` are ``dict[condition, DataFrame]``
         with standardised ``Coef.cond`` / ``P.value.cond`` columns, or ``None``
@@ -313,52 +331,85 @@ def run_pipeline(
     print(f'  Batches: {batches}')
     print(f'  Conditions: {conditions}')
 
+    # Series mapping RunID → Batch_Condition for PCA point labeling
+    _id_col = 'RunID' if 'RunID' in clean.columns else 'Run'
+    _lbl_col = 'Batch_Condition' if 'Batch_Condition' in clean.columns else 'Condition'
+    run_labels = clean.drop_duplicates(_id_col).set_index(_id_col)[_lbl_col]
+
     # ------------------------------------------------------------------
     # 3. QC: build matrix, filter runs, normalize
     # ------------------------------------------------------------------
-    print('[3/11] QC and normalization...')
-    fig = plot_quan_boxplots(clean, quan_cols=['PG.MaxLFQ'])
-    _save_fig(fig, os.path.join(plots_dir, 'qc_quantities.png'))
+    _norm_cache = os.path.join(tables_dir, 'pcadf_normalized.csv')
+    if not recompute and os.path.exists(_norm_cache):
+        print('[3/11] Loading normalized matrix from cache (recompute=False)...')
+        pcadf = pd.read_csv(_norm_cache, index_col=0)
+        # Filter clean to match cached runs and rebuild labels
+        if _id_col in clean.columns:
+            clean = clean[clean[_id_col].isin(pcadf.index)]
+            run_labels = (
+                clean.drop_duplicates(_id_col).set_index(_id_col)[_lbl_col]
+            )
+        batches    = sorted(clean['Batch'].dropna().unique().tolist())
+        conditions = sorted(clean['Condition'].dropna().unique().tolist())
+        single_batch = len(batches) <= 1 and (not batches or batches[0] == 'all')
+        limma_batches = [] if single_batch else batches
+    else:
+        print('[3/11] QC and normalization...')
+        fig = plot_quan_boxplots(clean, quan_cols=['PG.MaxLFQ'])
+        _save_fig(fig, os.path.join(plots_dir, 'qc_quantities.png'))
 
-    fullprotdf, pcadf = build_pcadf(clean, min_runs=0)
+        fullprotdf, pcadf = build_pcadf(clean, min_runs=0)
 
-    counts = plot_pg_counts(fullprotdf)
-    fig = plot_pg_hist(counts)
-    _save_fig(fig, os.path.join(plots_dir, 'qc_pg_counts.png'))
+        fig_pgbar, counts = plot_pg_counts(fullprotdf)
+        _save_fig(fig_pgbar, os.path.join(plots_dir, 'qc_pg_counts_bar.png'))
+        fig = plot_pg_hist(counts)
+        _save_fig(fig, os.path.join(plots_dir, 'qc_pg_hist.png'))
 
-    fullprotdf, clean, _ = filter_runs(
-        fullprotdf, clean, min_proteins=min_proteins_per_run
-    )
-    fullprotdf, pcadf = build_pcadf(clean, min_runs=0)
-
-    if normalize:
-        if normalization_method == 'maxlfq':
-            correction, _ = maxlfq_normalize(pcadf)
-        else:
-            correction, _ = median_normalize(pcadf)
-        fullprotdf = apply_normalization(fullprotdf, pcadf, correction)
-        # Rebuild pcadf from normalized fullprotdf (not raw clean)
-        pcadf = (
-            fullprotdf
-            .pivot_table(index='RunID', columns='Protein.Group', values='PG.MaxLFQ')
-            .replace(0, np.nan)
+        fullprotdf, clean, _ = filter_runs(
+            fullprotdf, clean, min_proteins=min_proteins_per_run
         )
+        fullprotdf, pcadf = build_pcadf(clean, min_runs=0)
 
-    pcadf.to_csv(os.path.join(tables_dir, 'pcadf_normalized.csv'))
+        if normalize:
+            if normalization_method == 'maxlfq':
+                correction, _ = maxlfq_normalize(pcadf)
+            else:
+                correction, _ = median_normalize(pcadf)
+            fullprotdf = apply_normalization(fullprotdf, pcadf, correction)
+            pcadf = (
+                fullprotdf
+                .pivot_table(index='RunID', columns='Protein.Group', values='PG.MaxLFQ')
+                .replace(0, np.nan)
+            )
+
+        pcadf.to_csv(_norm_cache)
 
     # ------------------------------------------------------------------
     # 4. Imputation
     # ------------------------------------------------------------------
-    print('[4/11] Imputation...')
-    zerodf = pcadf.fillna(0)
-    if impute:
-        imputed = (iterative_impute(pcadf) if impute_method == 'iterative'
-                   else knn_impute(pcadf))
-        fig = plot_truth_vs_imputed(zerodf, imputed)
-        _save_fig(fig, os.path.join(plots_dir, 'imputation_qc.png'))
-        imputed.to_csv(os.path.join(tables_dir, 'pcadf_imputed.csv'))
+    _imp_cache = os.path.join(tables_dir, 'pcadf_imputed.csv')
+    if impute and not recompute and os.path.exists(_imp_cache):
+        print('[4/11] Loading imputed matrix from cache (recompute=False)...')
+        imputed = pd.read_csv(_imp_cache, index_col=0)
+        # Align runs and proteins between pcadf and cached imputed
+        common_runs = pcadf.index.intersection(imputed.index)
+        common_prots = pcadf.columns.intersection(imputed.columns)
+        pcadf   = pcadf.loc[common_runs, common_prots]
+        imputed = imputed.loc[common_runs, common_prots]
+        if run_labels is not None:
+            run_labels = run_labels.reindex(common_runs)
+        zerodf = pcadf.fillna(0)
     else:
-        imputed = zerodf
+        print('[4/11] Imputation...')
+        zerodf = pcadf.fillna(0)
+        if impute:
+            imputed = (iterative_impute(pcadf) if impute_method == 'iterative'
+                       else knn_impute(pcadf))
+            fig = plot_truth_vs_imputed(zerodf, imputed)
+            _save_fig(fig, os.path.join(plots_dir, 'imputation_qc.png'))
+            imputed.to_csv(_imp_cache)
+        else:
+            imputed = zerodf
 
     # ------------------------------------------------------------------
     # 5. Feature cut
@@ -382,28 +433,28 @@ def run_pipeline(
     imputed_fc = imputed[proteins_to_keep]
 
     # ------------------------------------------------------------------
-    # 6. Pre-correction PCA
+    # 6. Pre-correction PCA (non-imputed and imputed, uncorrected)
     # ------------------------------------------------------------------
     print('[6/11] PCA (pre-correction)...')
-    if condition_substrings is not None:
+    for _pca_mat, _pca_tag in [(pcadf_fc, 'noimpute_uncorrected'),
+                                (imputed_fc, 'imputed_uncorrected')]:
         try:
-            _, _, clean_bybatch, _ = split_by_group(
-                imputed_fc, clean, batches, conditions
-            )
             ret = plot_pca_3d(
-                imputed_fc, batches, conditions, clean_bybatch,
-                title='Pre-correction PCA'
+                _pca_mat, batches, conditions, {},
+                run_labels=run_labels,
+                title=f'PCA ({_pca_tag.replace("_", " ")})',
             )
-            _save_fig(ret, os.path.join(plots_dir, 'pca_precorrection.png'))
+            _save_fig(ret, os.path.join(plots_dir, f'pca_{_pca_tag}.png'))
         except Exception as exc:
-            print(f'  Pre-correction PCA failed: {exc}')
+            print(f'  PCA {_pca_tag} failed: {exc}')
 
     # ------------------------------------------------------------------
     # 7-9: DEA requires condition_substrings
     # ------------------------------------------------------------------
     if condition_substrings is None:
         print('[7-11/11] Skipping DEA/correction/volcano/GO (no conditions defined).')
-        corrected    = imputed_fc.copy()
+        corrected_imputed  = imputed_fc.copy()
+        corrected_noimpute = pcadf_fc.copy()
         limma_imputed  = None
         limma_noimpute = None
         go_results     = {}
@@ -444,7 +495,8 @@ def run_pipeline(
 
         limma_imputed  = {}
         limma_noimpute = {}
-        limma_imp_full_for_corr = None
+        limma_imp_full_for_corr   = None
+        limma_noimpu_full_for_corr = None
 
         if dea_vs_mean:
             # Each condition vs mean of all others
@@ -470,6 +522,8 @@ def run_pipeline(
                 limma_noimpute[key] = _extract_cond(full_n, focal)
                 if limma_imp_full_for_corr is None:
                     limma_imp_full_for_corr = full_i
+                if limma_noimpu_full_for_corr is None:
+                    limma_noimpu_full_for_corr = full_n
         else:
             # All unique pairwise comparisons (or single-reference if given)
             if reference_condition:
@@ -510,55 +564,66 @@ def run_pipeline(
                     limma_noimpute[key] = _extract_cond(full_n, focal)
                 if limma_imp_full_for_corr is None:
                     limma_imp_full_for_corr = full_i
+                if limma_noimpu_full_for_corr is None:
+                    limma_noimpu_full_for_corr = full_n
                 i += len(focals)
 
         # ------------------------------------------------------------------
-        # 8. Batch / missingness correction (residuals from same limma run)
+        # 8. Batch / missingness correction — applied to both imputed and
+        #    non-imputed matrices using their respective limma coefficients
         # ------------------------------------------------------------------
         print('[8/11] Applying corrections...')
-        corrected = imputed_fc.copy()
 
-        if limma_imp_full_for_corr is not None:
-            miss_aligned = run_miss.reindex(corrected.index).fillna(0.0)
-
-            if missingness_covariate and 'Coef.global_missingness' in limma_imp_full_for_corr.columns:
-                corrected = limma_covariate_correct(
-                    corrected, limma_imp_full_for_corr,
-                    miss_aligned, coef_col='Coef.global_missingness'
+        def _apply_corrections(mat, limma_full, miss_vec):
+            out = mat.copy()
+            if limma_full is None:
+                return out
+            miss_aligned = miss_vec.reindex(out.index).fillna(0.0)
+            if missingness_covariate and 'Coef.global_missingness' in limma_full.columns:
+                out = limma_covariate_correct(
+                    out, limma_full, miss_aligned, coef_col='Coef.global_missingness'
                 )
-
             for b in limma_batches:
                 coef_col = f'Coef.{b}'
-                if coef_col in limma_imp_full_for_corr.columns:
+                if coef_col in limma_full.columns:
                     bvec = (
-                        imputed_fc.index.to_series()
+                        mat.index.to_series()
                         .str.contains(b, regex=False)
                         .astype(float)
-                        .reindex(corrected.index)
+                        .reindex(out.index)
                         .fillna(0.0)
                     )
-                    corrected = limma_covariate_correct(
-                        corrected, limma_imp_full_for_corr, bvec, coef_col
-                    )
+                    out = limma_covariate_correct(out, limma_full, bvec, coef_col)
+            return out
 
-        # Post-correction PCA
-        try:
-            _, _, clean_bybatch, _ = split_by_group(
-                corrected, clean, batches, conditions
-            )
-            ret = plot_pca_3d(
-                corrected, batches, conditions, clean_bybatch,
-                title='Post-correction PCA'
-            )
-            _save_fig(ret, os.path.join(plots_dir, 'pca_postcorrection.png'))
-        except Exception as exc:
-            print(f'  Post-correction PCA failed: {exc}')
+        corrected_imputed  = _apply_corrections(
+            imputed_fc, limma_imp_full_for_corr, run_miss
+        )
+        corrected_noimpute = _apply_corrections(
+            pcadf_fc, limma_noimpu_full_for_corr, run_miss
+        )
+
+        # Post-correction PCA (all 4 combinations)
+        for _pca_mat, _pca_tag in [
+            (corrected_noimpute, 'noimpute_corrected'),
+            (corrected_imputed,  'imputed_corrected'),
+        ]:
+            try:
+                ret = plot_pca_3d(
+                    _pca_mat, batches, conditions, {},
+                    run_labels=run_labels,
+                    title=f'PCA ({_pca_tag.replace("_", " ")})',
+                )
+                _save_fig(ret, os.path.join(plots_dir, f'pca_{_pca_tag}.png'))
+            except Exception as exc:
+                print(f'  PCA {_pca_tag} failed: {exc}')
 
         # ------------------------------------------------------------------
         # 9. Volcano plots
         # ------------------------------------------------------------------
         print('[9/11] Volcano plots...')
-        for key, ldf in limma_imputed.items():
+        _dea_dict = limma_imputed if dea_use_imputed else limma_noimpute
+        for key, ldf in _dea_dict.items():
             if 'Coef.cond' not in ldf.columns:
                 continue
             try:
@@ -580,7 +645,7 @@ def run_pipeline(
             print('[10/11] GO enrichment...')
             orgdb    = _ORGDB_MAP.get(go_organism, 'org.Hs.eg.db')
             universe = list(pcadf.columns)
-            for key, ldf in limma_imputed.items():
+            for key, ldf in _dea_dict.items():
                 if 'Coef.cond' not in ldf.columns:
                     continue
                 try:
@@ -595,6 +660,7 @@ def run_pipeline(
                             ont=go_ontology,
                             universe=universe,
                             output_dir=os.path.join(tables_dir, f'go_{key}'),
+                            rscript=rscript,
                         )
                     else:
                         up, down = go_enrichment(
@@ -622,13 +688,15 @@ def run_pipeline(
         else:
             print('[10/11] GO enrichment skipped.')
 
+    _default_corrected = corrected_imputed if dea_use_imputed else corrected_noimpute
+
     # ------------------------------------------------------------------
     # 11. RNA–protein correlation
     # ------------------------------------------------------------------
     if rna_path is not None:
         print('[11/11] RNA–protein correlation...')
         try:
-            _rna_protein_correlation(corrected, rna_path, plots_dir)
+            _rna_protein_correlation(_default_corrected, rna_path, plots_dir)
         except Exception as exc:
             print(f'  RNA correlation failed: {exc}')
     else:
@@ -636,12 +704,14 @@ def run_pipeline(
 
     print(f'Done. Outputs in: {output_dir}')
     return {
-        'pcadf':         pcadf,
-        'imputed':       imputed,
-        'corrected':     corrected,
-        'limma_imputed': limma_imputed,
-        'limma_noimpute':limma_noimpute,
-        'go_results':    go_results,
+        'pcadf':              pcadf,
+        'imputed':            imputed,
+        'corrected_imputed':  corrected_imputed,
+        'corrected_noimpute': corrected_noimpute,
+        'corrected':          _default_corrected,
+        'limma_imputed':      limma_imputed,
+        'limma_noimpute':     limma_noimpute,
+        'go_results':         go_results,
     }
 
 
@@ -700,6 +770,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Reference condition for DEA (e.g. DMSO, Young).')
     p.add_argument('--contam-keywords', nargs='+', default=None, metavar='KW',
                    help='Run-name keywords to exclude as blanks/washes.')
+    p.add_argument('--rscript', default='Rscript', metavar='PATH',
+                   help='Path to Rscript executable (default: resolve via PATH). '
+                        'Use an absolute path if the active R lacks clusterProfiler.')
     p.add_argument('--rna-path', default=None,
                    help='Path to genes×samples RNA CSV for protein–RNA correlation.')
 
@@ -731,6 +804,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    action='store_false')
     p.add_argument('--dea-vs-mean', dest='dea_vs_mean', action='store_true', default=False,
                    help='Compare each condition to mean of all others (default: all pairwise).')
+    p.add_argument('--dea-use-imputed', dest='dea_use_imputed', action='store_true', default=False,
+                   help='Use imputed limma results for volcano/GO (default: non-imputed).')
+    p.add_argument('--recompute', dest='recompute', action='store_true', default=False,
+                   help='Force recomputation of normalization and imputation even if cached tables exist.')
     p.set_defaults(missingness_covariate=True)
     p.add_argument('--min-proteins-per-run', type=int, default=2000)
     p.add_argument('--pval-thresh', type=float, default=0.01)
@@ -771,9 +848,12 @@ if __name__ == '__main__':
         go_ontology=args.go_ontology,
         missingness_covariate=args.missingness_covariate,
         dea_vs_mean=args.dea_vs_mean,
+        dea_use_imputed=args.dea_use_imputed,
+        recompute=args.recompute,
         min_proteins_per_run=args.min_proteins_per_run,
         pval_thresh=args.pval_thresh,
         fc_range=(args.fc_min, args.fc_max),
+        rscript=args.rscript,
     )
 
     # Summary

@@ -26,16 +26,18 @@ ensure_cran_pkg <- function(pkg) {
 }
 
 ensure_bioc_pkg <- function(pkg) {
-  if (!requireNamespace("BiocManager", quietly = TRUE)) {
-    install.packages("BiocManager", repos = "https://cloud.r-project.org")
-  }
-  if (!requireNamespace(pkg, quietly = TRUE)) {
-    message(sprintf("Installing missing Bioconductor package: %s", pkg))
-    BiocManager::install(pkg, ask = FALSE, update = FALSE)
-  }
-  if (!requireNamespace(pkg, quietly = TRUE)) {
-    stop(sprintf("Failed to install required Bioconductor package: %s", pkg))
-  }
+  if (requireNamespace(pkg, quietly = TRUE)) return(invisible(NULL))
+  stop(sprintf(
+    paste0(
+      "Required R package '%s' is not installed.\n",
+      "Install it in R with:\n",
+      "  BiocManager::install('%s')\n",
+      "or in the conda environment:\n",
+      "  conda install -c conda-forge -c bioconda bioconductor-%s\n",
+      "Or pass rscript='/usr/local/bin/Rscript' to run_pipeline() to use a system R that has it."
+    ),
+    pkg, pkg, tolower(pkg)
+  ))
 }
 
 ensure_bioc_pkg("clusterProfiler")

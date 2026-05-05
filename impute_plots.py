@@ -305,6 +305,7 @@ def plot_truth_vs_imputed(original, imputed, figsize=(10, 8), ax=None):
     if create_fig:
         plt.tight_layout()
         plt.show()
+        return fig
 
 
 # Runs-present-per-protein histogram
@@ -327,3 +328,4 @@ def plot_runs_per_protein(pcadf, figsize=(10, 5)):
     ax.axvline(q3, color='blue', linestyle=':', label=f'Q3={q3:.1f}')
     ax.legend()
     plt.show()
+    return fig
