@@ -174,8 +174,8 @@ def assign_metadata(df, run_meta,
         ``Batch_Condition`` columns added.
     """
     df = df.copy()
-    df['Batch'] = np.nan
-    df['Condition'] = np.nan
+    df['Batch'] = pd.array([pd.NA] * len(df), dtype=object)
+    df['Condition'] = pd.array([pd.NA] * len(df), dtype=object)
 
     run_values = df[run_col].astype(str)
 

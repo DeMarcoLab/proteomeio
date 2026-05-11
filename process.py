@@ -285,6 +285,9 @@ def run_pipeline(
         if isinstance(run_metadata, pd.DataFrame):
             run_metadata = run_metadata.copy()
             run_metadata.columns = [c.lower() for c in run_metadata.columns]
+            run_metadata = run_metadata.rename(columns={
+                'run': 'Run', 'batch': 'Batch', 'condition': 'Condition'
+            })
         clean = assign_metadata(clean, run_metadata)
         # Infer whether batches are meaningful (more than one distinct value)
         _batches_assigned = clean['Batch'].dropna().unique().tolist()
@@ -319,10 +322,11 @@ def run_pipeline(
             and clean['Batch'].dropna().unique().tolist()[0] == 'all'
         )
 
-    # Validate: no unassigned runs
+    # Drop runs not present in metadata (intentionally excluded by the caller)
     unassigned = clean.loc[clean['Batch'].isna(), 'Run'].unique().tolist()
     if unassigned:
-        raise ValueError(f'Runs with no batch assignment: {unassigned[:5]}')
+        print(f'  Dropping {len(unassigned)} run(s) with no metadata assignment.')
+        clean = clean.loc[clean['Batch'].notna()].copy()
 
     batches    = sorted(clean['Batch'].dropna().unique().tolist())
     conditions = sorted(clean['Condition'].dropna().unique().tolist())
@@ -331,10 +335,8 @@ def run_pipeline(
     print(f'  Batches: {batches}')
     print(f'  Conditions: {conditions}')
 
-    # Series mapping RunID → Batch_Condition for PCA point labeling
+    # _id_col is used below to filter clean when loading pcadf from cache
     _id_col = 'RunID' if 'RunID' in clean.columns else 'Run'
-    _lbl_col = 'Batch_Condition' if 'Batch_Condition' in clean.columns else 'Condition'
-    run_labels = clean.drop_duplicates(_id_col).set_index(_id_col)[_lbl_col]
 
     # ------------------------------------------------------------------
     # 3. QC: build matrix, filter runs, normalize
@@ -343,12 +345,9 @@ def run_pipeline(
     if not recompute and os.path.exists(_norm_cache):
         print('[3/11] Loading normalized matrix from cache (recompute=False)...')
         pcadf = pd.read_csv(_norm_cache, index_col=0)
-        # Filter clean to match cached runs and rebuild labels
+        # Filter clean to match cached runs
         if _id_col in clean.columns:
             clean = clean[clean[_id_col].isin(pcadf.index)]
-            run_labels = (
-                clean.drop_duplicates(_id_col).set_index(_id_col)[_lbl_col]
-            )
         batches    = sorted(clean['Batch'].dropna().unique().tolist())
         conditions = sorted(clean['Condition'].dropna().unique().tolist())
         single_batch = len(batches) <= 1 and (not batches or batches[0] == 'all')
@@ -365,9 +364,16 @@ def run_pipeline(
         fig = plot_pg_hist(counts)
         _save_fig(fig, os.path.join(plots_dir, 'qc_pg_hist.png'))
 
-        fullprotdf, clean, _ = filter_runs(
+        fullprotdf, clean, _run_counts = filter_runs(
             fullprotdf, clean, min_proteins=min_proteins_per_run
         )
+        if clean.empty:
+            _max_pg = int(_run_counts['n_proteins'].max()) if not _run_counts.empty else 0
+            raise ValueError(
+                f'All runs were removed by filter_runs (min_proteins_per_run={min_proteins_per_run}). '
+                f'The highest per-run protein count in this dataset is {_max_pg}. '
+                f'Re-run with min_proteins_per_run={max(1, _max_pg // 2)} or lower.'
+            )
         fullprotdf, pcadf = build_pcadf(clean, min_runs=0)
 
         if normalize:
@@ -383,6 +389,30 @@ def run_pipeline(
             )
 
         pcadf.to_csv(_norm_cache)
+
+    # Build run → label Series aligned to pcadf.index.
+    # RunID is constructed as "{run_name}-{batch}|{condition}" by build_pcadf;
+    # clean only has the base Run column so direct reindex won't match.
+    # Primary: try matching through clean columns; fallback: parse from RunID.
+    _lbl_col = 'Batch_Condition' if 'Batch_Condition' in clean.columns else 'Condition'
+    run_labels: pd.Series | None = None
+    for _try_col in [c for c in ['RunID', 'Run'] if c in clean.columns]:
+        _lmap = clean.drop_duplicates(_try_col).set_index(_try_col)[_lbl_col]
+        _cand = _lmap.reindex(pcadf.index)
+        if _cand.notna().any():
+            run_labels = _cand
+            break
+    if run_labels is None:
+        # Fallback: RunID suffix after last '-' that contains '|' is batch|condition
+        def _bc_from_runid(rid: str) -> str:
+            pos = rid.rfind('-')
+            suffix = rid[pos + 1:] if pos >= 0 else rid
+            return suffix if '|' in suffix else rid
+        if pcadf.index.astype(str).str.contains('|').any():
+            run_labels = pd.Series(
+                [_bc_from_runid(str(r)) for r in pcadf.index],
+                index=pcadf.index, name=_lbl_col,
+            )
 
     # ------------------------------------------------------------------
     # 4. Imputation
@@ -405,6 +435,11 @@ def run_pipeline(
         if impute:
             imputed = (iterative_impute(pcadf) if impute_method == 'iterative'
                        else knn_impute(pcadf))
+            # Imputation functions may return arrays or reset-index DataFrames;
+            # restore run/protein labels so downstream index lookups work.
+            imputed = pd.DataFrame(
+                np.asarray(imputed), index=pcadf.index, columns=pcadf.columns
+            )
             fig = plot_truth_vs_imputed(zerodf, imputed)
             _save_fig(fig, os.path.join(plots_dir, 'imputation_qc.png'))
             imputed.to_csv(_imp_cache)
@@ -419,7 +454,11 @@ def run_pipeline(
     _save_fig(fig, os.path.join(plots_dir, 'runs_per_protein.png'))
 
     if feature_cut is True:
-        proteins_to_keep = feature_cut_smooth_min(pcadf, plot=False)
+        _pre_figs = set(plt.get_fignums())
+        proteins_to_keep = feature_cut_smooth_min(pcadf, plot=True)
+        for _fn in sorted(set(plt.get_fignums()) - _pre_figs):
+            _save_fig(plt.figure(_fn),
+                      os.path.join(plots_dir, 'feature_cut_smoothed_variance.png'))
     elif feature_cut is not False and isinstance(feature_cut, int):
         n = feature_cut
         missing_counts = (pcadf.isna() | (pcadf == 0)).sum(axis=0)
@@ -485,7 +524,7 @@ def run_pipeline(
         if not extra_cov_frames:
             run_mean = imputed_fc.mean(axis=1).rename('run_mean')
             extra_cov_frames.append(run_mean.to_frame())
-        extra_cov = pd.concat(extra_cov_frames, axis=1)
+        extra_cov = pd.concat(extra_cov_frames, axis=1).fillna(0.0)
 
         def _extract_cond(full_df: pd.DataFrame, cond: str) -> pd.DataFrame:
             coef_c, pval_c = f'Coef.{cond}', f'P.value.{cond}'
@@ -508,6 +547,7 @@ def run_pipeline(
                     reference_condition=f'non_{focal}',
                     extra_covariates=extra_cov,
                     condition_patterns=[f'|{focal}'],
+                    rscript=rscript,
                 )
                 full_n = run_limma_multicond_cov(
                     pcadf_fc,
@@ -516,6 +556,7 @@ def run_pipeline(
                     reference_condition=f'non_{focal}',
                     extra_covariates=extra_cov,
                     condition_patterns=[f'|{focal}'],
+                    rscript=rscript,
                 )
                 key = f'{focal}_vs_others'
                 limma_imputed[key]  = _extract_cond(full_i, focal)
@@ -549,6 +590,7 @@ def run_pipeline(
                     reference_condition=ref,
                     extra_covariates=extra_cov,
                     condition_patterns=[f'|{c}' for c in focals],
+                    rscript=rscript,
                 )
                 full_n = run_limma_multicond_cov(
                     pcadf_fc,
@@ -557,6 +599,7 @@ def run_pipeline(
                     reference_condition=ref,
                     extra_covariates=extra_cov,
                     condition_patterns=[f'|{c}' for c in focals],
+                    rscript=rscript,
                 )
                 for focal in focals:
                     key = f'{focal}_vs_{ref}'

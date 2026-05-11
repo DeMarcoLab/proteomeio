@@ -5,10 +5,13 @@ Plotting functions: PG counts, boxplots, 3-D PCA, volcano, std-vs-median,
 Leiden clustering sweep.
 """
 
+import warnings
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
+
+warnings.filterwarnings('ignore', message='FigureCanvasAgg is non-interactive')
 from sklearn.decomposition import PCA
 import scanpy as sc
 import anndata
@@ -145,6 +148,7 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
                              subplot_kw={'projection': '3d'})
     if title:
         fig.suptitle(title, fontsize=11)
+        fig.subplots_adjust(top=0.88)
     labels_list = [None, mean_quan, run_missingness]
     titles = ['Batch|Condition', 'Mean expression', '# Nonzero']
 
@@ -167,15 +171,28 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
             elif run_labels is not None:
                 label_vals = run_labels.reindex(pcadf.index)
                 unique_labels = list(label_vals.dropna().unique())
-                palette = sns.color_palette('tab10', len(unique_labels))
-                for i, lbl in enumerate(unique_labels):
-                    mask = label_vals == lbl
-                    subX = X[mask.values]
-                    if len(subX) == 0:
-                        continue
-                    ax.scatter(subX[:, 0], subX[:, 1], subX[:, 2],
-                               marker='o', color=palette[i], label=str(lbl))
-                ax.legend(bbox_to_anchor=(0., -0.5), loc='lower left')
+                if unique_labels:
+                    palette = sns.color_palette('tab10', len(unique_labels))
+                    legend_handles = []
+                    for i, lbl in enumerate(unique_labels):
+                        mask = (label_vals == lbl).fillna(False)
+                        subX = X[mask.values]
+                        if len(subX) == 0:
+                            continue
+                        ax.scatter(subX[:, 0], subX[:, 1], subX[:, 2],
+                                   marker='o', color=palette[i])
+                        legend_handles.append(
+                            plt.Line2D([0], [0], marker='o', color='w',
+                                       markerfacecolor=palette[i],
+                                       markersize=8, label=str(lbl))
+                        )
+                    if legend_handles:
+                        ax.legend(handles=legend_handles,
+                                  bbox_to_anchor=(0., -0.5), loc='lower left',
+                                  fontsize=8)
+                else:
+                    # run_labels index doesn't match pcadf.index — plot all grey
+                    ax.scatter(X[:, 0], X[:, 1], X[:, 2], c='steelblue')
             else:
                 ax.scatter(X[:, 0], X[:, 1], X[:, 2], c='steelblue')
         else:
