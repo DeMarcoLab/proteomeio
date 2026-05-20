@@ -949,6 +949,7 @@ def run_limma_multicond_cov(pcadf, output_tsv, conditions, reference_condition,
         coef_renames[f'Coef.{pattern}'] = f'Coef.{cond}'
         coef_renames[f'P.value.{pattern}'] = f'P.value.{cond}'
         coef_renames[f't.{pattern}'] = f't.{cond}'
+        coef_renames[f'adj.P.Val.{pattern}'] = f'adj.P.Val.{cond}'
     for cn in extra_covariates.columns:
         coef_renames[f'Coef.{cn}'] = f'Coef.{cn}'     # already correct; no-op
 

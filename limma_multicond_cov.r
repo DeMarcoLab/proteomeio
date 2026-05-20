@@ -90,4 +90,13 @@ out_dir <- dirname(output_tsv)
 if (nchar(out_dir) > 0 && out_dir != ".")
     dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 write.fit(fit, file = output_tsv)
+
+# Append per-condition BH-adjusted p-values via topTable
+res <- read.delim(output_tsv, row.names = 1, check.names = FALSE)
+for (i in seq_along(conditions)) {
+    tt <- topTable(fit, coef = i, number = Inf, sort.by = "none")
+    col_name <- paste0("adj.P.Val.", rownames(design_mat)[i])
+    res[[col_name]] <- tt[rownames(res), "adj.P.Val"]
+}
+write.table(res, file = output_tsv, sep = "\t", quote = FALSE)
 cat(sprintf("Results written to: %s\n", output_tsv))

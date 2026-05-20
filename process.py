@@ -345,9 +345,15 @@ def run_pipeline(
     if not recompute and os.path.exists(_norm_cache):
         print('[3/11] Loading normalized matrix from cache (recompute=False)...')
         pcadf = pd.read_csv(_norm_cache, index_col=0)
-        # Filter clean to match cached runs
-        if _id_col in clean.columns:
+        # Filter clean to match cached runs.
+        # pcadf.index holds RunIDs ({Run}-{Batch}|{Condition}); clean may only
+        # have a plain Run column at this point (RunID is added by build_pcadf).
+        # Extract the base run name from the RunID index for matching.
+        _cached_run_names = pcadf.index.str.replace(r'-[^-]+\|.+$', '', regex=True)
+        if _id_col == 'RunID' and _id_col in clean.columns:
             clean = clean[clean[_id_col].isin(pcadf.index)]
+        else:
+            clean = clean[clean['Run'].isin(_cached_run_names)]
         batches    = sorted(clean['Batch'].dropna().unique().tolist())
         conditions = sorted(clean['Condition'].dropna().unique().tolist())
         single_batch = len(batches) <= 1 and (not batches or batches[0] == 'all')
@@ -471,6 +477,21 @@ def run_pipeline(
     pcadf_fc   = pcadf[proteins_to_keep]
     imputed_fc = imputed[proteins_to_keep]
 
+    # Post-normalization/filtering QC boxplot (RunID index → long format)
+    try:
+        _long_fc = (
+            pcadf_fc
+            .reset_index()
+            .melt(id_vars='RunID', var_name='Protein.Group', value_name='PG.MaxLFQ')
+            .dropna(subset=['PG.MaxLFQ'])
+        )
+        _long_fc['Batch_Condition'] = _long_fc['RunID'].str.extract(r'-([^-]+\|[^|]+)$')[0]
+        _long_fc['Run'] = _long_fc['RunID'].str.replace(r'-[^-]+\|[^|]+$', '', regex=True)
+        fig = plot_quan_boxplots(_long_fc, quan_cols=['PG.MaxLFQ'])
+        _save_fig(fig, os.path.join(plots_dir, 'qc_quantities_filtered.png'))
+    except Exception as exc:
+        print(f'  qc_quantities_filtered skipped: {exc}')
+
     # ------------------------------------------------------------------
     # 6. Pre-correction PCA (non-imputed and imputed, uncorrected)
     # ------------------------------------------------------------------
@@ -488,9 +509,10 @@ def run_pipeline(
             print(f'  PCA {_pca_tag} failed: {exc}')
 
     # ------------------------------------------------------------------
-    # 7-9: DEA requires condition_substrings
+    # 7-9: DEA requires at least two distinct, non-unknown conditions
     # ------------------------------------------------------------------
-    if condition_substrings is None:
+    _meaningful_conditions = [c for c in conditions if c != 'unknown']
+    if len(_meaningful_conditions) < 2:
         print('[7-11/11] Skipping DEA/correction/volcano/GO (no conditions defined).')
         corrected_imputed  = imputed_fc.copy()
         corrected_noimpute = pcadf_fc.copy()
@@ -527,10 +549,14 @@ def run_pipeline(
         extra_cov = pd.concat(extra_cov_frames, axis=1).fillna(0.0)
 
         def _extract_cond(full_df: pd.DataFrame, cond: str) -> pd.DataFrame:
-            coef_c, pval_c = f'Coef.{cond}', f'P.value.{cond}'
+            coef_c, pval_c, adj_c = f'Coef.{cond}', f'P.value.{cond}', f'adj.P.Val.{cond}'
             keep = [c for c in full_df.columns
-                    if c in {coef_c, pval_c, 'adj.P.Val'} or c.startswith('Coef.')]
-            return full_df[keep].rename(columns={coef_c: 'Coef.cond', pval_c: 'P.value.cond'})
+                    if c in {coef_c, pval_c, adj_c} or c.startswith('Coef.')]
+            return full_df[keep].rename(columns={
+                coef_c: 'Coef.cond',
+                pval_c: 'P.value.cond',
+                adj_c:  'adj.P.Val.cond',
+            })
 
         limma_imputed  = {}
         limma_noimpute = {}
