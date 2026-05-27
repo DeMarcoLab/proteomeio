@@ -83,6 +83,25 @@ def _save_fig(obj, path: str) -> None:
     plt.close(fig)
 
 
+def _map_uniprot_to_symbols(uniprot_cols: list) -> dict:
+    """Map UniProt protein group IDs to uppercase gene symbols via mygene."""
+    try:
+        import mygene
+    except ImportError:
+        return {}
+    mg = mygene.MyGeneInfo()
+    primary = [s.split(';')[0].split('-')[0].split('.')[0] for s in uniprot_cols]
+    results = mg.querymany(list(set(primary)), scopes='uniprot', fields='symbol',
+                           returnall=True, verbose=False)
+    uid_to_sym = {}
+    for hit in results.get('out', []):
+        uid = hit.get('query', '')
+        sym = hit.get('symbol')
+        if sym and uid not in uid_to_sym:
+            uid_to_sym[uid] = sym.upper()
+    return {col: uid_to_sym.get(pid) for col, pid in zip(uniprot_cols, primary)}
+
+
 def _rna_protein_correlation(corrected: pd.DataFrame, rna_path: str, plots_dir: str) -> None:
     """Z-score proteins and RNA, compute sample-wise linregress, save scatter."""
     from scipy import stats
@@ -93,14 +112,42 @@ def _rna_protein_correlation(corrected: pd.DataFrame, rna_path: str, plots_dir: 
     prot_z = corrected.apply(lambda col: (col - col.mean()) / col.std(), axis=0)
     rna_z  = rna.apply(lambda col: (col - col.mean()) / col.std(), axis=0)
 
+    # Map UniProt IDs → gene symbols so protein columns can be matched to RNA genes.
+    # Falls back to raw UniProt IDs if mygene is unavailable or returns no hits.
+    col_to_gene = _map_uniprot_to_symbols(prot_z.columns.tolist())
+    if any(v is not None for v in col_to_gene.values()):
+        prot_z = prot_z.rename(columns=col_to_gene)
+        prot_z = prot_z.loc[:, prot_z.columns.notna()]
+        prot_z = prot_z.loc[:, ~prot_z.columns.duplicated(keep='first')]
+        n_mapped = sum(1 for v in col_to_gene.values() if v is not None)
+        print(f'  Mapped {n_mapped}/{len(col_to_gene)} proteins to gene symbols')
+
     # Overlap: protein index contains run IDs; RNA columns are sample names.
-    # Try to match by extracting the sample portion of RunID (last token after '|').
+    # Try direct match first (RNA CSV columns == full run IDs with |condition),
+    # then strip the |condition suffix, then fall back to the condition token only.
     def _run_to_sample(rid):
         return rid.split('|')[-1] if '|' in str(rid) else str(rid)
 
-    prot_z.index = pd.Index([_run_to_sample(r) for r in prot_z.index])
+    import re as _re
+    rna_cols_set = set(rna_z.columns)
+
+    def _strip_meta(rid):
+        """Remove -batch|condition or |condition suffixes added by assign_metadata."""
+        s = str(rid).split('|')[0]          # drop |condition
+        s = _re.sub(r'-[^-]+$', '', s) if s not in rna_cols_set else s  # drop -batch
+        return s
+
+    # Strategy 1: direct match
     common_samples = prot_z.index.intersection(rna_z.columns)
-    common_genes   = prot_z.columns.intersection(rna_z.index)
+    if len(common_samples) == 0:
+        # Strategy 2: strip |condition and trailing -batch suffix
+        prot_z.index = pd.Index([_strip_meta(r) for r in prot_z.index])
+        common_samples = prot_z.index.intersection(rna_z.columns)
+    if len(common_samples) == 0:
+        # Strategy 3: condition token after | (original behaviour)
+        prot_z.index = pd.Index([_run_to_sample(r) for r in prot_z.index])
+        common_samples = prot_z.index.intersection(rna_z.columns)
+    common_genes = prot_z.columns.intersection(rna_z.index)
 
     if len(common_samples) == 0 or len(common_genes) == 0:
         print(f'  RNA correlation: no overlapping samples ({len(common_samples)}) '
