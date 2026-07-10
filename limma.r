@@ -1,4 +1,8 @@
 #!/usr/bin/env Rscript
+# DEPRECATED: no longer called by proteomeio.process.run_pipeline, which
+# runs DEA via limpa_pipeline.r (dpcDE, precision-weighted by limpa's
+# quantification standard errors). Kept for manual/direct use.
+#
 # Generic limma differential expression wrapper for proteomeio
 # Called via:
 #   Rscript limma.r <input_csv> <output_tsv> <condition_pattern> <batch1> [batch2] ...

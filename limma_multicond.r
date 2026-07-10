@@ -1,4 +1,8 @@
 #!/usr/bin/env Rscript
+# DEPRECATED: no longer called by proteomeio.process.run_pipeline — see the
+# deprecation note in limma.r; limpa_pipeline.r (dpcDE) is its replacement.
+# Kept for manual/direct use.
+#
 # Multi-condition limma: one indicator column per timepoint, each vs rest.
 # Called via:
 #   Rscript limma_multicond.r <input_csv> <output_dir> <cond1> <cond2> ... BATCHES <batch1> [batch2] ...

@@ -21,6 +21,13 @@ def r_impute(pcadf, methods=None, output_dir=None,
              input_path=None, rscript='Rscript'):
     """Run R-based imputation via ``imputes.r`` (bundled with this package).
 
+    .. deprecated::
+        Not part of :func:`proteomeio.process.run_pipeline`'s call graph
+        (was only reachable via direct/manual use already) — see the
+        deprecation note in ``imputes.r`` / on
+        :func:`proteomeio.processing.iterative_impute`. Kept for
+        manual/direct benchmarking use.
+
     Parameters
     ----------
     pcadf : DataFrame or str

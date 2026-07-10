@@ -33,6 +33,9 @@ from .processing import (
     run_limma_multicond_cov, run_limma_multicond,
     read_limma,
     limma_batch_correct,
+    run_limpa_pipeline,
+    propagate_batch_correction_se,
+    run_limpa_mds,
     go_enrichment,
     go_enrichment_clusterprofiler,
 )
@@ -42,6 +45,7 @@ from .plotting import (
     plot_pg_hist,
     plot_quan_boxplots,
     plot_pca_3d,
+    plot_mds_se,
     plot_volcano,
     plot_std_vs_median,
     leiden_sweep,
@@ -72,12 +76,13 @@ __all__ = [
     'knn_impute', 'feature_cut_smooth_min', 'read_imputed',
     'run_limma', 'run_limma_with_cov', 'limma_covariate_correct',
     'run_limma_multicond', 'run_limma_multicond_cov', 'read_limma',
-    'limma_batch_correct', 'go_enrichment', 'go_enrichment_clusterprofiler',
+    'limma_batch_correct', 'run_limpa_pipeline', 'propagate_batch_correction_se',
+    'run_limpa_mds', 'go_enrichment', 'go_enrichment_clusterprofiler',
     # pipeline
     'run_pipeline',
     # plotting
     'plot_pg_counts', 'plot_pg_hist', 'plot_quan_boxplots', 'plot_pca_3d',
-    'plot_volcano', 'plot_std_vs_median', 'leiden_sweep',
+    'plot_mds_se', 'plot_volcano', 'plot_std_vs_median', 'leiden_sweep',
     # benchmark
     'r_impute', 'iterative_impute_benchmark', 'mask_by_missingness', 'drop_lowest',
     # impute_plots

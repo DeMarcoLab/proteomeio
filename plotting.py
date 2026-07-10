@@ -207,6 +207,85 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
     return fig, X, pca
 
 
+# SE-weighted MDS ("leading z-statistic") scatter plot
+def plot_mds_se(coords, batches, conditions, colors=None, run_labels=None,
+                figsize=(7, 6), title=None):
+    """Plot SE-weighted MDS coordinates from ``run_limpa_mds``.
+
+    Unlike :func:`plot_pca_3d` (ordinary, unweighted PCA on raw log
+    quantities), distances here approximate limpa's "leading z-statistic"
+    between samples — see :func:`proteomeio.processing.run_limpa_mds` for
+    details. Coloring conventions match ``plot_pca_3d``'s first panel.
+
+    Parameters
+    ----------
+    coords : DataFrame
+        Output of :func:`proteomeio.processing.run_limpa_mds` — indexed by
+        Run, columns ``dim1``, ``dim2``, ``var_explained_1``, ``var_explained_2``.
+    batches, conditions : list
+        Batch and condition labels, used with *colors*.
+    colors : dict or None
+        ``{'batch|condition': color}`` mapping. Matched against *coords*'
+        index via substring containment.
+    run_labels : Series or None
+        Maps run ID (index of *coords*) to a label string; colors each
+        point by its label using a discrete categorical palette and a
+        legend. Used when *colors* is not given.
+    figsize : tuple
+    title : str or None
+        Optional plot title.
+
+    Returns
+    -------
+    Figure
+    """
+    fig, ax = plt.subplots(figsize=figsize)
+
+    plotted_any = False
+    if colors is not None:
+        for batch in batches:
+            for condition in conditions:
+                key = f'{batch}|{condition}'
+                if key not in colors:
+                    continue
+                mask = coords.index.to_series().str.contains(key, regex=False)
+                sub = coords.loc[mask]
+                if sub.empty:
+                    continue
+                ax.scatter(sub['dim1'], sub['dim2'], color=colors[key], label=key)
+                plotted_any = True
+        if plotted_any:
+            ax.legend(bbox_to_anchor=(1.02, 1), loc='upper left', fontsize=8)
+    elif run_labels is not None:
+        label_vals = run_labels.reindex(coords.index)
+        unique_labels = list(label_vals.dropna().unique())
+        if unique_labels:
+            palette = sns.color_palette('tab10', len(unique_labels))
+            for i, lbl in enumerate(unique_labels):
+                mask = (label_vals == lbl).fillna(False)
+                sub = coords.loc[mask]
+                if sub.empty:
+                    continue
+                ax.scatter(sub['dim1'], sub['dim2'], color=palette[i], label=str(lbl))
+                plotted_any = True
+            if plotted_any:
+                ax.legend(bbox_to_anchor=(1.02, 1), loc='upper left', fontsize=8)
+
+    if not plotted_any:
+        ax.scatter(coords['dim1'], coords['dim2'], c='steelblue')
+
+    ve1 = coords['var_explained_1'].iloc[0] if 'var_explained_1' in coords.columns else None
+    ve2 = coords['var_explained_2'].iloc[0] if 'var_explained_2' in coords.columns else None
+    xlabel = 'Leading z-statistic dim 1' + (f' ({ve1:.1%})' if ve1 is not None else '')
+    ylabel = 'Leading z-statistic dim 2' + (f' ({ve2:.1%})' if ve2 is not None else '')
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    if title:
+        ax.set_title(title)
+    fig.tight_layout()
+    return fig
+
+
 # Volcano plot
 def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
                  highlight=None, pcadf=None, xlim=(-4, 4), ylim=(-1, 25),

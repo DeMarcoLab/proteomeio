@@ -201,6 +201,14 @@ def maxlfq_normalize(pcadf):
     """Compute pairwise median-of-differences normalization and solve for
     an additive correction vector via least-squares.
 
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline`, which
+        quantifies via :func:`run_limpa_pipeline` — limpa's ``dpc``/
+        ``dpcQuant`` consume DIA-NN's already between-run-normalized
+        ``Precursor.Normalised`` values directly, so there is no separate
+        post-hoc protein-level normalization step in that flow. Kept for
+        manual/direct use on ``PG.MaxLFQ``-based matrices.
+
     Parameters
     ----------
     pcadf : DataFrame
@@ -234,6 +242,11 @@ def maxlfq_normalize(pcadf):
 
 def median_normalize(pcadf):
     """Compute per-run median normalization correction.
+
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline` — see the
+        deprecation note on :func:`maxlfq_normalize`. Kept for manual/direct
+        use.
 
     Parameters
     ----------
@@ -420,6 +433,13 @@ def iterative_impute(pcadf, estimator=None, n_estimators=50, max_depth=10,
     but a custom estimator instance may be provided via the *estimator*
     parameter.
 
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline`, which
+        quantifies via :func:`run_limpa_pipeline` (limpa's ``dpcQuant``
+        produces a complete protein matrix directly from precursor data,
+        with per-cell standard errors, so there is no separate impute step
+        or missingness-blind imputed value). Kept for manual/direct use.
+
     Parameters
     ----------
     pcadf : DataFrame
@@ -474,6 +494,11 @@ def iterative_impute(pcadf, estimator=None, n_estimators=50, max_depth=10,
 
 def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation', missing_values=np.nan):
     """Impute missing values with sklearn.impute.KNNImputer.
+
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline` — see the
+        deprecation note on :func:`iterative_impute`. Kept for manual/direct
+        use.
 
     Parameters
     ----------
@@ -709,6 +734,12 @@ def run_limma(pcadf, output_tsv, condition_pattern, batches,
               input_path=None, rscript='Rscript'):
     """Run limma differential expression via ``limma.r``.
 
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline`, which
+        runs DE via :func:`run_limpa_pipeline` (``dpcDE``, weighted by
+        limpa's per-cell quantification standard errors). Kept for
+        manual/direct use.
+
     Parameters
     ----------
     pcadf : DataFrame or str
@@ -766,6 +797,10 @@ def run_limma_with_cov(pcadf, output_tsv, condition_pattern, batches,
 
     Like :func:`run_limma` but also includes one or more continuous covariates
     (e.g. per-run missingness fraction) alongside the batch indicators.
+
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline` — see the
+        deprecation note on :func:`run_limma`. Kept for manual/direct use.
 
     Parameters
     ----------
@@ -837,6 +872,13 @@ def limma_covariate_correct(data, limma_df, covariate_series, coef_col):
     For each run *r* and protein *p*:
     ``corrected[r, p] = data[r, p] - covariate[r] * limma_coef[p]``
 
+    .. note::
+        Still used by :func:`proteomeio.process.run_pipeline` for batch/
+        missingness correction of the limpa-quantified matrix — this
+        function itself is not deprecated. Pair it with
+        :func:`propagate_batch_correction_se` to carry the coefficient's own
+        uncertainty into the corrected matrix's standard errors.
+
     Parameters
     ----------
     data : DataFrame
@@ -876,6 +918,13 @@ def run_limma_multicond_cov(pcadf, output_tsv, conditions, reference_condition,
     condition plus the supplied continuous covariates.  The result contains
     per-protein coefficients named ``Coef.<cond>`` for each condition and
     ``Coef.<covariate>`` for each covariate.
+
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline` — see the
+        deprecation note on :func:`run_limma`; :func:`run_limpa_pipeline` is
+        its direct replacement (same reference-level + covariate design,
+        but fit with ``dpcDE`` on limpa-quantified data). Kept for
+        manual/direct use.
 
     Parameters
     ----------
@@ -994,6 +1043,10 @@ def run_limma_multicond(pcadf, output_dir, conditions, batches,
     One R call, one contrast per condition (focal vs mean of all others).
     Writes one TSV per condition to *output_dir*.
 
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline` — see the
+        deprecation note on :func:`run_limma`. Kept for manual/direct use.
+
     Parameters
     ----------
     pcadf : DataFrame
@@ -1085,6 +1138,12 @@ def run_limma_multicond(pcadf, output_dir, conditions, batches,
 def limma_batch_correct(imputed, limma_df, coef_prefix='Coef.'):
     """Subtract per-batch limma coefficients from imputed data.
 
+    .. deprecated::
+        No longer used by :func:`proteomeio.process.run_pipeline`, which
+        uses :func:`limma_covariate_correct` (paired with
+        :func:`propagate_batch_correction_se`) on the limpa-quantified
+        matrix instead. Kept for manual/direct use.
+
     Parameters
     ----------
     imputed : DataFrame
@@ -1130,6 +1189,222 @@ def limma_batch_correct(imputed, limma_df, coef_prefix='Coef.'):
                 -diff_aligned, axis='columns'
             )
     return corrected
+
+
+# ---------------------------------------------------------------------------
+## limpa: quantification + differential expression with propagated SEs
+# ---------------------------------------------------------------------------
+
+def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscript'):
+    """Run limpa quantification and DE via ``limpa_pipeline.r`` (one subprocess).
+
+    Replaces the old imputation (:func:`iterative_impute`/:func:`knn_impute`)
+    + limma (:func:`run_limma_multicond_cov`) flow. Quantification
+    (``dpc``/``dpcQuant``/``dpcImpute``) runs exactly once; differential
+    expression (``dpcDE``/``eBayes``) runs once per entry in
+    *contrast_groups*, reusing the same quantification.
+
+    Parameters
+    ----------
+    report_path : str
+        Path to a **natural-scale (unlogged)** precursor-level DIA-NN report
+        (``.parquet``/``.tsv``), already restricted by the caller to the
+        runs/protein-groups to quantify. ``Precursor.Normalised`` is read
+        (matching ``readDIANN``'s default), so that column must be present
+        and unlogged.
+    output_dir : str
+        Directory for quantification outputs and per-group DE tables.
+    contrast_groups : list[dict]
+        One dict per DE design to fit, each with keys:
+
+        ``name`` : str
+            Used to name the group's output TSV (``dea_<name>.tsv``).
+        ``design`` : DataFrame
+            Design matrix *without* an intercept column (one is added
+            automatically). Index = raw DIA-NN ``Run`` names (must match
+            the report's ``Run`` column — not the pipeline's synthesized
+            ``RunID``). Columns = condition indicators / batch indicators /
+            numeric covariates, already named as desired (these names
+            become ``Coef.<name>`` directly, no renaming step needed).
+        ``conditions`` : list[str]
+            Subset of ``design.columns`` that are the focal condition
+            coefficients for this group; these get ``adj.P.Val.<name>`` and
+            ``SE.<name>`` columns appended.
+    rscript : str
+        Path to the ``Rscript`` executable.
+
+    Returns
+    -------
+    dict
+        ``protein_quant``, ``protein_se`` : DataFrame (Protein.Group x Run,
+        natural log) — complete, no NaNs.
+        ``protein_genes`` : DataFrame of protein annotation/QC columns
+        (``NPeptides``, ``PropObs``, etc.) from ``dpcQuant``.
+        ``peptide_quant``, ``peptide_se`` : DataFrame (Precursor.Id x Run,
+        natural log) from ``dpcImpute`` — not consumed by
+        :func:`proteomeio.process.run_pipeline`, provided for manual/ad-hoc
+        per-precursor inspection.
+        ``dea`` : ``dict[name, DataFrame]`` — one entry per *contrast_groups*
+        item, with columns ``Coef.<coef>``/``P.value.<coef>``/``t.<coef>``
+        per design column, plus ``adj.P.Val.<cond>``/``SE.<cond>`` for each
+        of that group's ``conditions``.
+    """
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    r_script_path = os.path.join(_pkg_dir, 'limpa_pipeline.r')
+
+    os.makedirs(output_dir, exist_ok=True)
+    dea_dir = os.path.join(output_dir, 'dea')
+    os.makedirs(dea_dir, exist_ok=True)
+
+    manifest_rows = []
+    for group in contrast_groups:
+        name = group['name']
+        design = group['design']
+        conditions = group['conditions']
+        design_csv = os.path.join(output_dir, f'design_{name}.csv')
+        design.to_csv(design_csv)
+        output_tsv = os.path.join(dea_dir, f'dea_{name}.tsv')
+        manifest_rows.append({
+            'design_csv': design_csv,
+            'output_tsv': output_tsv,
+            'conditions': ';'.join(conditions),
+        })
+    manifest = pd.DataFrame(manifest_rows, columns=['design_csv', 'output_tsv', 'conditions'])
+    manifest_csv = os.path.join(output_dir, 'manifest.csv')
+    manifest.to_csv(manifest_csv, index=False)
+
+    cmd = [rscript, r_script_path, report_path, output_dir, manifest_csv]
+    print(f'Running: {" ".join(cmd)}')
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    print(result.stdout)
+    if result.returncode != 0:
+        print(result.stderr)
+        raise RuntimeError(f'limpa_pipeline.r failed (exit {result.returncode})')
+
+    protein_quant = pd.read_csv(os.path.join(output_dir, 'protein_quant.csv'), index_col=0).T
+    protein_se = pd.read_csv(os.path.join(output_dir, 'protein_se.csv'), index_col=0).T
+    protein_genes = pd.read_csv(os.path.join(output_dir, 'protein_genes.csv'), index_col=0)
+    peptide_quant = pd.read_csv(os.path.join(output_dir, 'precursor_impute.csv'), index_col=0).T
+    peptide_se = pd.read_csv(os.path.join(output_dir, 'precursor_se.csv'), index_col=0).T
+
+    dea = {}
+    for group in contrast_groups:
+        name = group['name']
+        output_tsv = os.path.join(dea_dir, f'dea_{name}.tsv')
+        dea[name] = read_limma(output_tsv, drop_rows=['X'])
+
+    return {
+        'protein_quant': protein_quant,
+        'protein_se': protein_se,
+        'protein_genes': protein_genes,
+        'peptide_quant': peptide_quant,
+        'peptide_se': peptide_se,
+        'dea': dea,
+    }
+
+
+def propagate_batch_correction_se(se_df, coef_se, covariate_series):
+    """Inflate per-cell standard errors after subtracting a covariate's effect.
+
+    When :func:`limma_covariate_correct`-style residual subtraction removes
+    ``covariate[r] * coef[p]`` from ``data[r, p]``, the coefficient itself
+    carries its own uncertainty. This adds that uncertainty back into the
+    per-cell SE so it isn't silently dropped by the correction:
+    ``se_new[r, p] = sqrt(se_old[r, p]**2 + (covariate[r] * coef_se[p])**2)``.
+
+    Parameters
+    ----------
+    se_df : DataFrame
+        Run x Protein standard-error matrix to inflate (e.g. limpa's
+        ``protein_se``).
+    coef_se : Series
+        Per-protein standard error of the covariate's coefficient (e.g. a
+        ``SE.<covariate>`` column from a limpa DE result), indexed by
+        protein.
+    covariate_series : Series
+        Per-run covariate values, indexed by run ID (must align with
+        ``se_df.index``).
+
+    Returns
+    -------
+    DataFrame
+        Copy of *se_df* with the covariate's uncertainty propagated in.
+    """
+    coef_se_aligned = coef_se.reindex(se_df.columns).fillna(0.0)
+    cov_aligned = covariate_series.reindex(se_df.index).fillna(0.0)
+
+    added_variance = np.outer(cov_aligned.values ** 2, coef_se_aligned.values ** 2)
+    out = se_df.copy()
+    out.values[:] = np.sqrt(se_df.values ** 2 + added_variance)
+    return out
+
+
+def run_limpa_mds(quant, se, output_csv, top=500, rscript='Rscript'):
+    """SE-weighted MDS ("leading z-statistic") coordinates via ``limpa_mds.r``.
+
+    Runs limpa's own ``plotMDSUsingSEs`` (``plot=FALSE``) and returns just
+    the 2-D coordinates and variance-explained, so the plot itself can be
+    redrawn with :func:`proteomeio.plotting.plot_mds_se`, styled consistently
+    with the rest of the pipeline (batch/condition coloring, run labels).
+
+    Distances in this MDS approximate the "leading z-statistic" between
+    samples: for each pair of runs, limpa computes a per-protein
+    z-statistic ``(E_i - E_j) / sqrt(SE_i**2 + SE_j**2)``, RMS-averages the
+    ``top`` largest-magnitude ones, and uses that as the pairwise distance.
+    Unlike ordinary PCA (:func:`proteomeio.plotting.plot_pca_3d`), this
+    directly incorporates limpa's per-cell quantification uncertainty —
+    poorly-quantified proteins (large SE) contribute small z-statistics and
+    are naturally excluded from the "leading" set, rather than distorting
+    the plot the way they can in unweighted PCA.
+
+    Parameters
+    ----------
+    quant, se : DataFrame
+        Run x Protein matrices (e.g. limpa's ``protein_quant``/``protein_se``,
+        or a batch/missingness-corrected pair from
+        :func:`limma_covariate_correct`/:func:`propagate_batch_correction_se`).
+        Any consistent log scale works — the z-statistic is a ratio of
+        squared differences to squared SEs, so a common log-base rescaling
+        of both cancels out. Must have at least 3 runs.
+    output_csv : str
+        Path for the coordinates CSV written by the R script.
+    top : int
+        Number of top (largest z-statistic) proteins used per pairwise
+        sample comparison (limpa's own default is 500).
+    rscript : str
+        Path to the ``Rscript`` executable.
+
+    Returns
+    -------
+    DataFrame
+        Indexed by Run, columns ``dim1``, ``dim2``, ``var_explained_1``,
+        ``var_explained_2``.
+    """
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    r_script_path = os.path.join(_pkg_dir, 'limpa_mds.r')
+
+    out_dir = os.path.dirname(output_csv) or os.getcwd()
+    os.makedirs(out_dir, exist_ok=True)
+    quant_csv = os.path.join(out_dir, os.path.splitext(os.path.basename(output_csv))[0] + '_quant_input.csv')
+    se_csv    = os.path.join(out_dir, os.path.splitext(os.path.basename(output_csv))[0] + '_se_input.csv')
+    # R (and limpa's EList convention) expects rows=proteins, columns=runs —
+    # the transpose of Python's Run x Protein convention.
+    quant.T.to_csv(quant_csv)
+    se.T.to_csv(se_csv)
+
+    cmd = [rscript, r_script_path, quant_csv, se_csv, output_csv, str(top)]
+    print(f'Running: {" ".join(cmd)}')
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    print(result.stdout)
+    if result.returncode != 0:
+        print(result.stderr)
+        raise RuntimeError(f'limpa_mds.r failed (exit {result.returncode})')
+
+    coords = pd.read_csv(output_csv, index_col=0)
+    return coords.rename(columns={
+        'var.explained.1': 'var_explained_1',
+        'var.explained.2': 'var_explained_2',
+    })
 
 
 # GO analysis

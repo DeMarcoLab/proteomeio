@@ -1,4 +1,10 @@
 #!/usr/bin/env Rscript
+# DEPRECATED: no longer called by proteomeio.process.run_pipeline, which
+# quantifies via limpa_pipeline.r (limpa's dpcQuant produces a complete
+# protein matrix directly from precursor data, with per-cell standard
+# errors, so there is no separate impute step). Kept for manual/direct use
+# via proteomeio.benchmark.r_impute.
+#
 # Generic R imputation wrapper for proteomeio
 # Called via: Rscript imputes.r <input_csv> <output_dir> <method1> [method2] ...
 #

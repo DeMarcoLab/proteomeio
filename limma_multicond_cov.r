@@ -1,4 +1,9 @@
 #!/usr/bin/env Rscript
+# DEPRECATED: no longer called by proteomeio.process.run_pipeline, which now
+# runs DEA via limpa_pipeline.r (dpcDE, precision-weighted by limpa's
+# quantification standard errors) — the direct replacement for this script's
+# reference-level + covariate design. Kept for manual/direct use.
+#
 # limma_multicond_cov.r
 #
 # Multicondition limma with a single reference level and continuous covariates.
