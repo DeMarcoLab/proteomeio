@@ -212,6 +212,7 @@ def run_pipeline(
     go_ontology: str = 'BP',
     # DEA (limpa dpcDE)
     missingness_covariate: bool = True,
+    extra_covariates: Union[dict, pd.DataFrame, None] = None,
     dea_vs_mean: bool = False,
     # Caching
     recompute: bool = False,
@@ -281,6 +282,13 @@ def run_pipeline(
         GO ontology for clusterProfiler: ``'BP'``, ``'CC'``, ``'MF'``, ``'ALL'``.
     missingness_covariate : bool
         Add per-run global missingness as a continuous covariate in the DEA design.
+    extra_covariates : dict or DataFrame or None
+        Additional continuous per-run covariates to add to the DEA design (and to
+        the returned ``corrected``/``corrected_se``, same mechanism as
+        ``missingness_covariate``/batch). Dict form: ``{run_name: {col: value, ...}}``.
+        DataFrame form: indexed by raw ``Run`` name (or with a ``run`` column),
+        one column per covariate; column names become ``Coef.<name>`` in the DEA
+        output directly, so name them accordingly (e.g. ``g2m_minus_s_score``).
     dea_vs_mean : bool
         ``False`` (default): all unique pairwise comparisons; keys ``'{cond}_vs_{ref}'``.
         When ``reference_condition`` is also given, only comparisons against that
@@ -558,6 +566,24 @@ def run_pipeline(
     for b in limma_batches:
         cov_frame[b] = (run_meta_df['Batch'].reindex(cov_frame.index) == b).astype(float)
 
+    # Extra user-supplied continuous covariates (e.g. cell-cycle score), keyed by
+    # raw Run name — normalised the same way as run_metadata's DataFrame form.
+    extra_cov_df = None
+    if extra_covariates is not None:
+        if isinstance(extra_covariates, dict):
+            extra_cov_df = pd.DataFrame.from_dict(extra_covariates, orient='index')
+        else:
+            extra_cov_df = extra_covariates.copy()
+            extra_cov_df.columns = [str(c).lower() if str(c).lower() == 'run' else c
+                                     for c in extra_cov_df.columns]
+            if 'run' in extra_cov_df.columns:
+                extra_cov_df = extra_cov_df.set_index('run')
+        extra_cov_cols = list(extra_cov_df.columns)
+        for col in extra_cov_cols:
+            cov_frame[col] = extra_cov_df[col].reindex(cov_frame.index).astype(float)
+    else:
+        extra_cov_cols = []
+
     def _build_design(focals: list[str]) -> pd.DataFrame:
         d = cov_frame.copy()
         for c in focals:
@@ -684,6 +710,18 @@ def run_pipeline(
                 out = limma_covariate_correct(out, dea_full, bvec, coef_col)
                 if se_col in dea_full.columns:
                     out_se = propagate_batch_correction_se(out_se, dea_full[se_col], bvec)
+        for col in extra_cov_cols:
+            coef_col, se_col = f'Coef.{col}', f'SE.{col}'
+            if coef_col in dea_full.columns:
+                cov_aligned = (
+                    extra_cov_df[col]
+                    .rename(index=run_to_runid_map)
+                    .reindex(out.index)
+                    .fillna(0.0)
+                )
+                out = limma_covariate_correct(out, dea_full, cov_aligned, coef_col)
+                if se_col in dea_full.columns:
+                    out_se = propagate_batch_correction_se(out_se, dea_full[se_col], cov_aligned)
         return out, out_se
 
     corrected, corrected_se = _apply_corrections(quant, quant_se)
