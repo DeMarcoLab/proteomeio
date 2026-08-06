@@ -9,6 +9,7 @@ import os
 import subprocess
 import shutil
 import tempfile
+import math
 
 import pandas as pd
 import numpy as np
@@ -1419,7 +1420,7 @@ def go_enrichment(limma_df, conditions_col='Coef.cond', pval_col='P.value.cond',
     conditions_col, pval_col : str
         Column names for fold-change coefficient and p-value.
     fc_range : tuple
-        ``(min_abs_fc, max_abs_fc)`` for selecting significant genes.
+        ``(min_abs_fc, max_abs_fc)`` as |log2FC|, for selecting significant genes.
     pval_thresh : float
         P-value cutoff.
     organism : str
@@ -1430,12 +1431,18 @@ def go_enrichment(limma_df, conditions_col='Coef.cond', pval_col='P.value.cond',
     enrich_up, enrich_down : DataFrames
     """
     fc_lo, fc_hi = fc_range
+    # `conditions_col` (limpa's Coef.<cond>) is natural-log fold-change —
+    # limpa_pipeline.r scales log2 estimates by log(2) before saving so they
+    # line up with the rest of the (natural-log) pipeline — but fc_range is
+    # documented/used elsewhere as a |log2FC| bound. Convert back to log2
+    # before filtering so fc_range means what its name says; otherwise the
+    # default (1, 6) demands an e^1 ~= 2.72x change on a coefficient that's
+    # rarely above ~0.4 for realistic effect sizes, silently returning nothing.
+    log2fc = limma_df[conditions_col] / math.log(2)
     sig_mask = limma_df[pval_col] < pval_thresh
 
-    up = limma_df[(limma_df[conditions_col] > fc_lo) &
-                  (limma_df[conditions_col] < fc_hi) & sig_mask]
-    down = limma_df[(limma_df[conditions_col] < -fc_lo) &
-                    (limma_df[conditions_col] > -fc_hi) & sig_mask]
+    up = limma_df[(log2fc > fc_lo) & (log2fc < fc_hi) & sig_mask]
+    down = limma_df[(log2fc < -fc_lo) & (log2fc > -fc_hi) & sig_mask]
 
     # Propagate cutoff to g:Profiler; otherwise Scanpy defaults can apply
     # an implicit user_threshold of 0.05.
@@ -1475,7 +1482,7 @@ def go_enrichment_clusterprofiler(
     conditions_col, pval_col : str
         Column names for fold-change coefficient and p-value.
     fc_range : tuple
-        ``(min_abs_fc, max_abs_fc)`` for selecting significant genes.
+        ``(min_abs_fc, max_abs_fc)`` as |log2FC|, for selecting significant genes.
     pval_thresh : float
         P-value cutoff.
     orgdb : str
@@ -1503,12 +1510,15 @@ def go_enrichment_clusterprofiler(
         clusterProfiler enrichment tables for up/down lists.
     """
     fc_lo, fc_hi = fc_range
+    # See go_enrichment() above: conditions_col is limpa's natural-log Coef.<cond>,
+    # while fc_range is documented/used as a |log2FC| bound — convert before
+    # filtering so the default (1, 6) doesn't silently demand an e^1 ~= 2.72x
+    # change and return nothing.
+    log2fc = limma_df[conditions_col] / math.log(2)
     sig_mask = limma_df[pval_col] < pval_thresh
 
-    up = limma_df[(limma_df[conditions_col] > fc_lo) &
-                  (limma_df[conditions_col] < fc_hi) & sig_mask]
-    down = limma_df[(limma_df[conditions_col] < -fc_lo) &
-                    (limma_df[conditions_col] > -fc_hi) & sig_mask]
+    up = limma_df[(log2fc > fc_lo) & (log2fc < fc_hi) & sig_mask]
+    down = limma_df[(log2fc < -fc_lo) & (log2fc > -fc_hi) & sig_mask]
 
     genes_up = [str(g) for g in up.index]
     genes_down = [str(g) for g in down.index]

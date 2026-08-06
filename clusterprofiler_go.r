@@ -86,7 +86,11 @@ normalize_genes <- function(gene_vec) {
     return(unique(cleaned[cleaned != ""]))
   }
 
-  is_uniprot <- grepl("^[A-NR-Z][0-9][A-Z0-9]{3}[0-9]$|^A0A[0-9A-Z]{7,}$", cleaned)
+  # Standard UniProt accessions start with any letter (including O/P/Q, which
+  # a previous [A-NR-Z] character class incorrectly excluded, silently
+  # failing to recognize accessions like P12345/Q9Y6K9/O43426 as UniProt IDs
+  # and falling through to treating them as unmapped gene symbols).
+  is_uniprot <- grepl("^[A-Z][0-9][A-Z0-9]{3}[0-9]$|^A0A[0-9A-Z]{7,}$", cleaned)
   if (sum(is_uniprot) == 0) {
     return(unique(toks))
   }

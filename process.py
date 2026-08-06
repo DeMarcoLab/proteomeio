@@ -858,6 +858,21 @@ def run_pipeline(
     else:
         print('[9/9] RNA correlation skipped.')
 
+    # ------------------------------------------------------------------
+    # Missingness mask: which proteins were NOT quantified pre-limpa.
+    # ------------------------------------------------------------------
+    # limpa's protein_quant ('quant'/'corrected') is a complete, empirical-Bayes-
+    # quantified matrix — it has no missing values at all, by construction. The
+    # only place "was this protein actually detected for this run" survives is
+    # the pre-limpa QC-stage pcadf (real NaNs; build_pcadf also nulls literal
+    # zeros there). Reindex it (label-based, not positional — pcadf's index/
+    # columns come from Python sets and aren't guaranteed to be in the same
+    # order as limpa's output, and pcadf's protein columns are a superset of
+    # corrected_fc's once feature_cut has dropped some) onto corrected_fc's
+    # final run x protein grid, so True/index alignment is unambiguous for
+    # anyone consuming results['corrected'] alongside this mask.
+    missing_mask = pcadf.isna().reindex(index=corrected_fc.index, columns=corrected_fc.columns)
+
     print(f'Done. Outputs in: {output_dir}')
     return {
         'pcadf_qc':      pcadf,
@@ -865,6 +880,7 @@ def run_pipeline(
         'se':            quant_se_fc,
         'corrected':     corrected_fc,
         'corrected_se':  corrected_se_fc,
+        'missing_mask':  missing_mask,
         'dea':           dea,
         'go_results':    go_results,
         'mds':           mds_results,
