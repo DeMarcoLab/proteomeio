@@ -133,6 +133,7 @@ python process.py report.parquet ./out \
 | `--reference-condition` | *(none)* | Limit DEA to comparisons against this condition. Omit for all pairwise. |
 | `--dea-vs-mean` | `False` | Compare each condition to mean of all others instead of pairwise. |
 | `--contam-keywords KW …` | DIA-NN defaults | Run-name keywords to exclude as blanks/washes. |
+| `--contam-tag TAG` | `auto` | `Protein.Group` substring identifying contaminants. `auto` detects `Cont_` (0602_Universal_Contaminants.fasta) or `cRAP` (older camprotR database); pass an explicit tag to force one. |
 | `--rna-path` | *(none)* | Path to genes×samples RNA CSV for protein–RNA correlation. |
 | `--no-remove-contaminants` | remove=True | Disable cRAP contaminant removal. |
 | `--feature-cut true\|false\|N` | `true` | Feature filtering: smooth-min, none, or max-missing-runs threshold. |
@@ -169,7 +170,37 @@ clean = pio.remove_contam_precursors(clean)   # toggle: remove_contaminants
 `fromreport` reads `.parquet` or `.tsv`, excludes runs whose names match
 `contamkw`. `cleanreport` applies lib-PG and precursor Q-value filters and
 log-transforms quantity columns. `remove_contam_precursors` removes protein
-groups that share precursor features with cRAP entries.
+groups that share precursor features with contaminant entries.
+
+**Contaminant tag must match the search database.** `remove_contam_precursors`
+identifies contaminants by substring match on `Protein.Group`, and the prefix
+depends on which contaminant FASTA the search used: **`Cont_`** for the current
+`0602_Universal_Contaminants.fasta`, `cRAP` for the older camprotR database. A
+tag that matches nothing is otherwise a silent no-op — DIA-NN's
+`--cont-quant-exclude` still protects its own normalisation, but contaminant
+protein groups and contaminant-sharing groups would stay in the matrix, the DE
+tests and the GO input.
+
+`run_pipeline` therefore takes `contam_tag`, defaulting to `'auto'`: it detects
+which prefix is present in the report (`Cont_`, then `cRAP`), prints the tag it
+chose and the protein-group count before/after removal, and **skips the step
+with a warning instead of running a no-op** when no tag matches. Pass an
+explicit tag to force one:
+
+```python
+results = pio.run_pipeline(..., contam_tag='Cont_')   # or 'auto' (default)
+```
+
+```bash
+python process.py report.parquet ./out --contam-tag Cont_
+```
+
+Calling the underlying function directly (notebook flow) still requires the
+tag explicitly, since its own default is unchanged:
+
+```python
+clean = pio.remove_contam_precursors(clean, contam_tag='Cont_')
+```
 
 ### 2. Metadata assignment
 
@@ -424,7 +455,7 @@ proteins above and below the FC window respectively.
 |---|---|
 | `fromreport(report, contamkw, dropcontam)` | Load DIA-NN `.parquet` or `.tsv`; exclude blank/wash runs |
 | `cleanreport(df, lib_pg_qval, qval, quan_cols)` | Q-value filter + log-transform |
-| `remove_contam_precursors(clean, contam_tag)` | Remove cRAP-overlapping protein groups |
+| `remove_contam_precursors(clean, contam_tag)` | Remove contaminant-overlapping protein groups. `contam_tag` must match the search database's accession prefix (`Cont_` for `0602_Universal_Contaminants.fasta`; default `cRAP`) |
 | `assign_metadata(df, run_meta)` | Add Batch / Condition / Batch_Condition columns; accepts dict or DataFrame |
 | `build_pcadf(clean, min_runs, quan_col)` | Pivot long-form report → Run × Protein matrix |
 | `filter_runs(fullprotdf, clean, min_proteins)` | Drop under-covered runs |

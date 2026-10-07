@@ -75,6 +75,43 @@ def _match_substrings(values, substr_map: dict) -> dict:
     return result
 
 
+_KNOWN_CONTAM_TAGS = ('Cont_', 'cRAP')
+
+
+def _resolve_contam_tag(clean: pd.DataFrame, contam_tag: str):
+    """Return the contaminant ``Protein.Group`` tag actually present in *clean*.
+
+    Contaminant removal is a substring match, so a tag that matches nothing is a
+    silent no-op — which is exactly what happens when the report was searched
+    with a database whose prefix differs from the requested tag
+    (``Cont_`` for 0602_Universal_Contaminants.fasta, ``cRAP`` for the older
+    camprotR database).  ``contam_tag='auto'`` tries each known prefix in turn.
+
+    Returns the resolved tag, or ``None`` when nothing matches (caller should
+    then skip the removal step rather than run a no-op).
+    """
+    groups = clean['Protein.Group'].dropna().astype(str)
+
+    if contam_tag != 'auto':
+        if not groups.str.contains(contam_tag, regex=False).any():
+            print(f'  Warning: contam_tag {contam_tag!r} matches no Protein.Group. '
+                  'Contaminant removal would be a no-op — check which contaminant '
+                  'FASTA the search used.')
+            return None
+        return contam_tag
+
+    for tag in _KNOWN_CONTAM_TAGS:
+        if groups.str.contains(tag, regex=False).any():
+            print(f'  Contaminant tag auto-detected: {tag!r}')
+            return tag
+
+    tried = ', '.join(repr(t) for t in _KNOWN_CONTAM_TAGS)
+    print(f'  Warning: no contaminant protein groups found (tried {tried}); '
+          'skipping contaminant removal. Was a contaminant FASTA included in '
+          'the search?')
+    return None
+
+
 def _save_fig(obj, path: str) -> None:
     """Save a matplotlib Figure (or (fig, ...) tuple) to path."""
     fig = obj[0] if isinstance(obj, tuple) else obj
@@ -204,6 +241,7 @@ def run_pipeline(
     rna_path: str | None = None,
     # Step toggles
     remove_contaminants: bool = True,
+    contam_tag: str = 'auto',
     feature_cut: Union[bool, int] = True,
     go_analysis: bool = True,
     # Method choices
@@ -263,7 +301,14 @@ def run_pipeline(
     rna_path : str or None
         Path to genes×samples RNA CSV for protein–RNA correlation.
     remove_contaminants : bool
-        Remove cRAP-overlapping protein groups.
+        Remove contaminant-overlapping protein groups.
+    contam_tag : str
+        Substring identifying contaminant ``Protein.Group`` entries.
+        ``'auto'`` (default) detects the prefix present in the report, trying
+        ``'Cont_'`` (0602_Universal_Contaminants.fasta) then ``'cRAP'`` (older
+        camprotR database).  Pass an explicit tag to force one.  When the tag
+        matches nothing the step is skipped with a warning rather than running
+        as a silent no-op.
     feature_cut : bool or int
         ``True``  → smooth-min NaN threshold (``feature_cut_smooth_min``), computed
         on the pre-quantification QC matrix.
@@ -347,7 +392,13 @@ def run_pipeline(
     diann_report = fromreport(report_path, contamkw=contam_keywords)
     clean = cleanreport(diann_report)
     if remove_contaminants:
-        clean = remove_contam_precursors(clean)
+        tag = _resolve_contam_tag(clean, contam_tag)
+        if tag is not None:
+            n_before = clean['Protein.Group'].nunique()
+            clean = remove_contam_precursors(clean, contam_tag=tag)
+            n_after = clean['Protein.Group'].nunique()
+            print(f'  Contaminant removal ({tag!r}): '
+                  f'{n_before} -> {n_after} protein groups')
 
     # ------------------------------------------------------------------
     # 2. Assign metadata
@@ -945,6 +996,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Reference condition for DEA (e.g. DMSO, Young).')
     p.add_argument('--contam-keywords', nargs='+', default=None, metavar='KW',
                    help='Run-name keywords to exclude as blanks/washes.')
+    p.add_argument('--contam-tag', default='auto', metavar='TAG',
+                   help="Protein.Group substring identifying contaminants. "
+                        "'auto' detects 'Cont_' (0602_Universal_Contaminants.fasta) "
+                        "or 'cRAP' (older camprotR database); pass an explicit tag "
+                        "to force one.")
     p.add_argument('--rscript', default='Rscript', metavar='PATH',
                    help='Path to Rscript executable (default: resolve via PATH). '
                         'Use an absolute path if the active R lacks clusterProfiler.')
@@ -1006,6 +1062,7 @@ if __name__ == '__main__':
         contam_keywords=args.contam_keywords,
         rna_path=args.rna_path,
         remove_contaminants=args.remove_contaminants,
+        contam_tag=args.contam_tag,
         feature_cut=args.feature_cut,
         go_analysis=args.go_analysis,
         go_method=args.go_method,
