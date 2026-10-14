@@ -38,6 +38,17 @@ from .processing import (
     run_limpa_mds,
     go_enrichment,
     go_enrichment_clusterprofiler,
+    detect_channels,
+    normalize_to_channel,
+    split_channels,
+    sum_channels_report,
+    fraction_new,
+    fit_turnover,
+    compare_turnover,
+    turnover_rates,
+    compare_rates,
+    estimate_growth_rate,
+    growth_mixture_pdf,
 )
 
 from .plotting import (
@@ -49,6 +60,10 @@ from .plotting import (
     plot_volcano,
     plot_std_vs_median,
     leiden_sweep,
+    plot_turnover_curves,
+    plot_turnover_k_scatter,
+    plot_synthesis_degradation,
+    plot_growth_rate_fit,
 )
 
 from .benchmark import (
@@ -78,11 +93,17 @@ __all__ = [
     'run_limma_multicond', 'run_limma_multicond_cov', 'read_limma',
     'limma_batch_correct', 'run_limpa_pipeline', 'propagate_batch_correction_se',
     'run_limpa_mds', 'go_enrichment', 'go_enrichment_clusterprofiler',
+    # multiplexed (SILAC / plexDIA)
+    'detect_channels', 'normalize_to_channel', 'split_channels',
+    'sum_channels_report', 'fraction_new', 'fit_turnover', 'compare_turnover',
+    'turnover_rates', 'compare_rates', 'estimate_growth_rate', 'growth_mixture_pdf',
     # pipeline
     'run_pipeline',
     # plotting
     'plot_pg_counts', 'plot_pg_hist', 'plot_quan_boxplots', 'plot_pca_3d',
     'plot_mds_se', 'plot_volcano', 'plot_std_vs_median', 'leiden_sweep',
+    'plot_turnover_curves', 'plot_turnover_k_scatter', 'plot_synthesis_degradation',
+    'plot_growth_rate_fit',
     # benchmark
     'r_impute', 'iterative_impute_benchmark', 'mask_by_missingness', 'drop_lowest',
     # impute_plots

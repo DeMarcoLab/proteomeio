@@ -127,7 +127,7 @@ python process.py report.parquet ./out \
 
 | Flag | Default | Description |
 |---|---|---|
-| `--metadata-csv PATH` | *(none)* | CSV with columns `run,batch,condition`; supersedes `--batch`/`--condition`. |
+| `--metadata-csv PATH` | *(none)* | CSV with columns `run,batch,condition` (+ optional numeric `time` for SILAC turnover); supersedes `--batch`/`--condition`. |
 | `--batch SUBSTR=LABEL` | *(none)* | Batch substring mapping; repeat for each batch. Omit for single-batch mode. |
 | `--condition SUBSTR=LABEL` | *(none)* | Condition substring mapping; repeat for each condition. |
 | `--reference-condition` | *(none)* | Limit DEA to comparisons against this condition. Omit for all pairwise. |
@@ -146,12 +146,156 @@ python process.py report.parquet ./out \
 | `--pval-thresh` | `0.01` | P-value cutoff for DEA significance and GO gene selection. |
 | `--fc-min` / `--fc-max` | `1.0` / `6.0` | \|log2FC\| window for selecting DE proteins for GO input. |
 | `--recompute` | `False` | Force recomputation of the cached QC matrix. |
+| `--channels`, `--sum-channels`, `--normalize-channel`, `--channel-qvalue`, `--channel-contrasts`, `--turnover-new/--turnover-old` | — | Multiplexed reports only; see "Multiplexed / pulsed SILAC reports". |
 
 `--no-normalize`, `--no-impute`, `--impute-method`, and `--normalization-method`
 have been removed: limpa's `dpc`/`dpcQuant` consume DIA-NN's already
 between-run-normalized `Precursor.Normalised` values directly and produce a
 complete (imputation-free) protein matrix, so there's no separate
 normalize/impute step to toggle in the current pipeline.
+
+---
+
+## Multiplexed / pulsed SILAC reports
+
+Reports from autodiann with `MULTIPLEX=true` (DIA-NN `--channels`) have one
+row per precursor **per channel**, with the channel name in `Channel` (L / M /
+H) and a channel-level `Channel.Q.Value`. `run_pipeline` detects this
+automatically (two or more non-empty `Channel` values); label-free reports,
+whose `Channel` is empty, go through the unchanged pipeline above.
+
+```python
+results = pio.run_pipeline(
+    'final/report.parquet', './out',
+    run_metadata=pd.read_csv('runs.csv'),   # run,batch,condition[,time]
+    sum_channels=['M', 'H'],                # total protein = M + H (optional)
+    normalize_channel=None,                 # e.g. 'L' for a spike-in standard
+    turnover={'new': 'H', 'old': 'M'},      # needs a numeric `time` per run
+    reference_condition='ctrl',
+)
+results['channels']   # per-channel analysis (same keys as label-free + 'samples')
+results['total']      # summed-channel analysis (same keys as label-free) or None
+results['turnover']   # fraction_new / fraction_new_se / fits / comparisons, or None
+results['channel_info']
+```
+
+```bash
+python process.py report.parquet ./out --metadata-csv runs.csv \
+    --sum-channels M,H --turnover-new H --turnover-old M \
+    --reference-condition ctrl
+```
+
+**Per channel (`out/channels/`).** Each (MS run, channel) is a sample: `Run`
+becomes `"{run}#{channel}"` (original kept in `MS.Run`) and the channel is an
+extra condition axis, `Condition = "{condition}_{channel}"`. Rows failing
+`Channel.Q.Value <= channel_qval` (default 0.01) are dropped. All channels are
+quantified in **one** limpa fit, and DE is one joint `dpcDE` fit with the MS
+run as a blocking factor (channels of a run are paired), from which the
+`channel_contrasts` are estimated:
+
+| Kind | Key | Meaning |
+|---|---|---|
+| `within` | `trt_vs_ctrl__H` | condition contrast within one channel |
+| `interaction` | `trt_vs_ctrl__H_over_M` | change of log(H/M) between conditions — the single-pulse "did turnover change" test |
+| `between` | `H_vs_M__ctrl` | channel contrast within a condition |
+
+Condition pairs follow the label-free scheme (`reference_condition`,
+all pairs, or `dea_vs_mean`). Channel pairs follow the order of `channels`
+(later over earlier; default L, M, H). Batch indicators, the missingness
+covariate and `extra_covariates` are per MS run and shared by its channels,
+so batch correction works as for label-free data. Run filtering
+(`min_proteins_per_run`), the feature cut and the missingness covariate are
+judged per **MS run** (protein seen in any channel), so a channel that is
+sparse by design — heavy early in a pulse — doesn't drop runs or proteins or
+get regressed out.
+
+If pulse time varies within a condition, the per-channel DE pools time
+points (a warning is printed); put time into the condition labels
+(`ctrl_t24`, ...) to compare like with like. Turnover fitting uses `time`
+separately.
+
+**Total protein (`out/total/`).** `sum_channels` adds the unlogged
+intensities of those channels per (run, precursor) — a channel missing for
+that precursor counts as 0, and `Channel.Q.Value` is not applied, so low
+early-pulse H contributes ~0 instead of dropping the precursor — and the
+result is analysed exactly like a label-free report. `PG.MaxLFQ` (QC only) is
+summed per protein group the same way.
+
+**Normalisation.** By default DIA-NN's `Precursor.Normalised` is used as-is
+(autodiann's `--channel-run-norm` for pulsed SILAC keeps channel ratios within
+a run). `normalize_channel='L'` instead normalises on that channel alone
+(e.g. a spike-in standard): quantities are rebuilt from un-normalised
+`Precursor.Quantity`, and each run is shifted by the median offset of its
+reference-channel precursors, applied to all channels of the run. The shifts
+are written to `out/channel_normalization_shifts.csv`. The reference channel
+is still quantified but left out of DE contrasts.
+
+**Turnover (`out/turnover/`).** With `turnover={'new': 'H', 'old': 'M'}` and a
+numeric `time` per run (`run_metadata` / `--metadata-csv` column):
+
+- `fraction_new` = new / (new + old) per MS run and protein, from the
+  per-channel limpa quantities: `r = log H - log M`,
+  `f = 1 / (1 + e^-r)`, `SE_f = f(1-f) * sqrt(se_H^2 + se_M^2)`. Shifts common
+  to both channels (batch, loading) cancel. **Measured values only by
+  default:** a run contributes a fraction for a protein only when that protein
+  was observed (passing `Channel.Q.Value`) in both the new and old channels
+  of the run — limpa's matrix is complete, and a fraction from imputed
+  channels (≈0.5 when both are imputed) is not a measurement.
+  `turnover={'use_imputed': True, ...}` / `--turnover-use-imputed` restores
+  the imputed behaviour.
+- `fit_turnover` fits `f(t) = 1 - exp(-k t)` per protein and condition
+  (weighted NLS, `k >= 0`) → `k`, `k_se`, `half_life = ln2 / k`. `k` is the
+  apparent rate and includes dilution by growth (`k_deg = k - k_growth`).
+  A single pulse time is enough (the curve passes through the origin): then
+  `k = -ln(1 - f̄) / t` with `f̄` the inverse-variance weighted mean over
+  runs. Needs `min_points` (default 3) runs with a measured fraction per
+  protein and condition; `min_times` (default 1) sets the number of distinct
+  pulse times required.
+- `compare_turnover` z-tests `k` between conditions (BH-adjusted), against
+  `reference_condition` if given, otherwise all pairs.
+- **Synthesis / degradation (steady state)**, with
+  `turnover={..., 'doubling_time': T}` (or `'growth_rate': mu`; either may
+  be a dict per condition) / `--doubling-time T`: `turnover_rates` gives
+  degradation `k_deg = k - ln2/T` (`deg_half_life = ln2/k_deg`) and synthesis
+  `k_syn = k * P`, `P` the protein's new+old abundance (weighted mean of
+  `log P` over the condition's runs, measured values only). `k_syn` is in
+  quantification units per unit time: comparable between conditions as far
+  as run normalisation allows (use `normalize_channel` with a spike-in), and
+  between proteins only as far as intensity tracks copy number.
+  `compare_rates` z-tests `k_deg` differences and `log k_syn` ratios
+  between conditions (BH-adjusted). `k_deg <= 0` (turnover no faster than
+  dilution) is kept, half-life NaN.
+- **Growth rate from the data**: `'doubling_time': 'estimate'` (pooled over
+  conditions) or `'estimate_by_condition'` / `--doubling-time estimate`.
+  `estimate_growth_rate` fits the lower edge of the `k` distribution — at
+  steady state `k = mu + k_deg` with `k_deg >= 0`, so stable proteins pile up
+  at `k = mu` — by maximum likelihood: `k_i = mu + d_i + e_i`, `d_i = 0` for
+  a stable fraction and exponential otherwise, `e_i ~ N(0, k_se_i^2 + tau^2)`,
+  plus a small uniform outlier term; bootstrap CI over proteins. Any bias
+  common to all `k` (e.g. a label-incorporation lag) moves `mu` with it, so
+  `k_deg = k - mu` stays self-consistent; it assumes some proteins are
+  effectively stable. Writes `growth_rate_estimate.tsv`, `growth_rate_fit.png`.
+
+Outputs: `fraction_new.csv`, `fraction_new_se.csv`, `turnover_fits.tsv`,
+`turnover_{a}_vs_{b}.tsv`, `turnover_k_{a}_vs_{b}.png`, `turnover_curves.png`;
+with a doubling time also `turnover_rates.tsv`, `rates_{a}_vs_{b}.tsv`,
+`synthesis_degradation.png` (and `growth_rate_estimate.tsv`,
+`growth_rate_fit.png` when estimated).
+
+| Parameter / flag | Default | Description |
+|---|---|---|
+| `channels` / `--channels L,M,H` | all | Channels to analyse, in contrast order |
+| `sum_channels` / `--sum-channels M,H` | none | Channels summed into the total-protein analysis |
+| `normalize_channel` / `--normalize-channel CH` | none | Spike-in channel used alone for run normalisation |
+| `channel_qval` / `--channel-qvalue` | `0.01` | `Channel.Q.Value` cutoff (per-channel analysis only) |
+| `channel_contrasts` / `--channel-contrasts` | `within,interaction,between` | Per-channel contrast kinds |
+| `turnover` / `--turnover-new H --turnover-old M` | none | Fraction-new and turnover fitting |
+| `turnover['use_imputed']` / `--turnover-use-imputed` | `False` | Include limpa-imputed values in fraction new |
+| `turnover['doubling_time']` / `--doubling-time T` | none | Steady-state synthesis and degradation rates; `'estimate'` infers it from the `k` distribution |
+
+The channel-agnostic precursor key for summing is `Precursor.Id`;
+`sum_channels_report` raises if no precursor appears in more than one channel
+of a run (i.e. if the id turned out to be channel-specific).
 
 ---
 
@@ -462,7 +606,14 @@ proteins above and below the FC window respectively.
 | `split_by_group(pcadf, clean, batches, conditions)` | Stratify matrices by batch / condition |
 | `harmony_correct(pcadf, batch_key, n_comps)` | Harmony PCA-space batch correction |
 | `feature_cut_smooth_min(pcadf, cutoff, plot)` | Smooth-min NaN-count feature filter |
-| `run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript)` | limpa quantification (`dpc`/`dpcQuant`/`dpcImpute`) + DEA (`dpcDE`); used by `run_pipeline` |
+| `run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript)` | limpa quantification (`dpc`/`dpcQuant`/`dpcImpute`) + DEA (`dpcDE`); contrast groups may carry a `block` Series and a `contrasts` matrix; used by `run_pipeline` |
+| `detect_channels(df)` | Channel names in a report (`[]` when label-free) |
+| `normalize_to_channel(df, channel, channel_qval)` | Normalise all channels of each run on one reference (spike-in) channel |
+| `split_channels(df, channels, channel_qval)` | Per-channel-sample report (`Run` = `"{run}#{channel}"`, `MS.Run` kept) |
+| `sum_channels_report(df, channels)` | Sum channels per (run, precursor) into a label-free-shaped total report |
+| `fraction_new(quant, se, samples, new, old)` | new / (new + old) per MS run and protein, with SE |
+| `fit_turnover(frac, frac_se, time, condition)` | Per-protein `1 - exp(-k t)` fits → `k`, `k_se`, half-life |
+| `compare_turnover(fits, pairs)` | Between-condition z-test on `k`, BH-adjusted |
 | `limma_covariate_correct(data, limma_df, covariate_series, coef_col)` | Subtract covariate × coefficient; used by `run_pipeline` for batch/missingness correction |
 | `propagate_batch_correction_se(se_df, coef_se, covariate_series)` | Inflate per-cell SEs to reflect a correction coefficient's own uncertainty |
 | `run_limpa_mds(quant, se, output_csv, top, rscript)` | SE-weighted MDS ("leading z-statistic") coordinates via `limpa::plotMDSUsingSEs`; used by `run_pipeline` |
@@ -488,6 +639,8 @@ proteins above and below the FC window respectively.
 | `plot_volcano(limma_df, coef_col, pval_col, highlight)` | Volcano plot with optional gene highlights |
 | `plot_std_vs_median(pca_bycondition, conditions, genes_interest)` | Per-gene std vs median, split by condition |
 | `leiden_sweep(data, n_comps, n_neighbors)` | Leiden clustering quality sweep (silhouette score) |
+| `plot_turnover_curves(frac, frac_se, time, condition, fits, proteins)` | Fraction-new vs time with fitted curves |
+| `plot_turnover_k_scatter(comparison, focal, ref)` | Per-protein `k`, one condition vs another |
 
 ### `impute_plots`
 
@@ -653,7 +806,7 @@ wrappers. They do not need to be invoked directly.
 
 | Script | Called by | Description |
 |---|---|---|
-| `limpa_pipeline.r` | `run_limpa_pipeline` | **Current.** limpa quantification (`readDIANN`→`dpc`→`dpcQuant`→`dpcImpute`, once) + DEA (`dpcDE`→`eBayes`, once per contrast group); used by `run_pipeline` |
+| `limpa_pipeline.r` | `run_limpa_pipeline` | **Current.** limpa quantification (`readDIANN`→`dpc`→`dpcQuant`→`dpcImpute`, once) + DEA (`dpcDE`→`eBayes`, once per contrast group, optional `block` and `contrasts.fit`); used by `run_pipeline` |
 | `limpa_mds.r` | `run_limpa_mds` | **Current.** SE-weighted MDS coordinates via `limpa::plotMDSUsingSEs(..., plot=FALSE)`; used by `run_pipeline` |
 | `clusterprofiler_go.r` | `go_enrichment_clusterprofiler` | enrichGO with optional universe |
 | `limma.r` | `run_limma` *(deprecated)* | Pairwise limma with batch indicators |

@@ -26,9 +26,14 @@ try:
         limma_covariate_correct, propagate_batch_correction_se,
         run_limpa_mds,
         go_enrichment, go_enrichment_clusterprofiler,
+        detect_channels, normalize_to_channel, split_channels, sum_channels_report,
+        fraction_new, fit_turnover, compare_turnover, CHANNEL_SEP,
+        turnover_rates, compare_rates, estimate_growth_rate,
     )
     from .plotting import (
         plot_pg_counts, plot_pg_hist, plot_quan_boxplots, plot_pca_3d, plot_mds_se, plot_volcano,
+        plot_turnover_curves, plot_turnover_k_scatter, plot_synthesis_degradation,
+        plot_growth_rate_fit,
     )
     from .impute_plots import plot_truth_vs_imputed, plot_runs_per_protein
 except ImportError:
@@ -42,9 +47,14 @@ except ImportError:
         limma_covariate_correct, propagate_batch_correction_se,
         run_limpa_mds,
         go_enrichment, go_enrichment_clusterprofiler,
+        detect_channels, normalize_to_channel, split_channels, sum_channels_report,
+        fraction_new, fit_turnover, compare_turnover, CHANNEL_SEP,
+        turnover_rates, compare_rates, estimate_growth_rate,
     )
     from proteomeio.plotting import (  # type: ignore[no-redef]
         plot_pg_counts, plot_pg_hist, plot_quan_boxplots, plot_pca_3d, plot_mds_se, plot_volcano,
+        plot_turnover_curves, plot_turnover_k_scatter, plot_synthesis_degradation,
+        plot_growth_rate_fit,
     )
     from proteomeio.impute_plots import (  # type: ignore[no-redef]
         plot_truth_vs_imputed, plot_runs_per_protein,
@@ -225,160 +235,135 @@ def _rna_protein_correlation(corrected: pd.DataFrame, rna_path: str, plots_dir: 
 # Main pipeline
 # ---------------------------------------------------------------------------
 
-def run_pipeline(
-    report_path: str,
+def _channel_contrast_groups(cov_frame, sample_meta, dea_channels, kinds,
+                             reference_condition=None, dea_vs_mean=False):
+    """Design + contrasts for the joint per-channel DE fit (multiplexed data).
+
+    One indicator per ``{condition}_{channel}`` group except the first
+    (absorbed into the intercept) is added to *cov_frame* (batch /
+    missingness / extra covariates, shared by the channels of an MS run).
+    Contrasts over the group means, for the channels in *dea_channels*:
+
+    ``within``      ``{A}_vs_{B}__{ch}``: condition A vs B within one channel.
+    ``interaction`` ``{A}_vs_{B}__{b}_over_{a}``: change of log(b/a) between
+                    conditions (e.g. a turnover / fraction-new change).
+    ``between``     ``{b}_vs_{a}__{C}``: channel b vs a within condition C.
+
+    Channel pairs ``(a, b)`` follow the order of *dea_channels* (b after a,
+    so L/M/H gives M_vs_L, H_vs_L, H_vs_M). Condition pairs follow the
+    label-free scheme: all pairs, pairs against *reference_condition*, or
+    each condition vs the mean of the others (``{A}_vs_others``).
+
+    Returns ``(contrast_groups, contrast_names)``; empty when nothing is
+    estimable.
+    """
+    groups = sorted(sample_meta['Condition'].dropna().unique())
+    design = cov_frame.copy()
+    clash = set(groups[1:]) & set(design.columns)
+    if clash:
+        raise ValueError(f'condition_channel group names clash with covariate/batch '
+                         f'names: {sorted(clash)}')
+    for g in groups[1:]:
+        design[g] = (sample_meta['Condition'].reindex(design.index) == g).astype(float)
+    group_set = set(groups)
+    bio = sorted(c for c in sample_meta['BioCondition'].dropna().unique() if c != 'unknown')
+    ch_pairs = [(a, b) for i, a in enumerate(dea_channels) for b in dea_channels[i + 1:]]
+
+    def _cond_weights(ch):
+        """{label: {group: weight}} for the condition comparisons in channel ch."""
+        out = {}
+        if len(bio) < 2:
+            return out
+        if dea_vs_mean:
+            for f in bio:
+                w = {f'{f}_{ch}': 1.0}
+                for o in bio:
+                    if o != f:
+                        w[f'{o}_{ch}'] = -1.0 / (len(bio) - 1)
+                out[f'{f}_vs_others'] = w
+        else:
+            if reference_condition:
+                pairs = [(c, reference_condition) for c in bio if c != reference_condition]
+            else:
+                pairs = [(b, a) for i, a in enumerate(bio) for b in bio[i + 1:]]
+            for f, r in pairs:
+                out[f'{f}_vs_{r}'] = {f'{f}_{ch}': 1.0, f'{r}_{ch}': -1.0}
+        return out
+
+    weights: dict[str, dict] = {}
+    if 'within' in kinds:
+        for ch in dea_channels:
+            for lbl, w in _cond_weights(ch).items():
+                weights[f'{lbl}__{ch}'] = w
+    if 'interaction' in kinds:
+        for a, b in ch_pairs:
+            wa, wb = _cond_weights(a), _cond_weights(b)
+            for lbl in wb:
+                w = dict(wb[lbl])
+                for g, v in wa[lbl].items():
+                    w[g] = w.get(g, 0.0) - v
+                weights[f'{lbl}__{b}_over_{a}'] = w
+    if 'between' in kinds:
+        for c in sorted(sample_meta['BioCondition'].dropna().unique()):
+            for a, b in ch_pairs:
+                weights[f'{b}_vs_{a}__{c}'] = {f'{c}_{b}': 1.0, f'{c}_{a}': -1.0}
+
+    coefs = ['(Intercept)'] + list(design.columns)
+    cmat = {}
+    for name, w in weights.items():
+        absent = [g for g in w if g not in group_set]
+        if absent:
+            print(f'  Contrast {name} skipped: no samples in {absent}')
+            continue
+        vec = pd.Series(0.0, index=coefs)
+        for g, v in w.items():
+            if g != groups[0]:
+                vec[g] += v
+        cmat[name] = vec
+    if not cmat:
+        return [], []
+    contrasts = pd.DataFrame(cmat)
+    block = sample_meta['MS.Run'].reindex(design.index)
+    group = {'name': 'channels', 'design': design, 'conditions': list(design.columns),
+             'block': block, 'contrasts': contrasts}
+    return [group], list(contrasts.columns)
+
+
+def _analyze(
+    diann_report: pd.DataFrame,
     output_dir: str,
     *,
-    # Explicit per-run metadata (overrides substring matching when provided)
-    run_metadata: Union[dict, pd.DataFrame, None] = None,
-    # Metadata via index substrings — dicts of {run_name_substring: label}.
-    # Longer substrings matched first to handle overlapping names.
-    # batch_substrings=None → single 'all' batch, no batch term in limma.
-    batch_substrings: dict | None = None,
-    condition_substrings: dict | None = None,
-    reference_condition: str | None = None,
-    contam_keywords: list | None = None,
-    rna_path: str | None = None,
-    # Step toggles
-    remove_contaminants: bool = True,
-    contam_tag: str = 'auto',
-    feature_cut: Union[bool, int] = True,
-    go_analysis: bool = True,
-    # Method choices
-    go_method: str = 'clusterprofiler-universe', # 'clusterprofiler-universe' | 'gseapy'
-    go_organism: str = 'hsapiens',
-    go_ontology: str = 'BP',
-    # DEA (limpa dpcDE)
-    missingness_covariate: bool = True,
-    extra_covariates: Union[dict, pd.DataFrame, None] = None,
-    dea_vs_mean: bool = False,
-    # Caching
-    recompute: bool = False,
-    # QC
-    min_proteins_per_run: int = 2000,
-    # DE / GO thresholds
-    pval_thresh: float = 0.01,
-    fc_range: tuple = (1.0, 6.0),
-    rscript: str = 'Rscript',
+    run_metadata,
+    batch_substrings,
+    condition_substrings,
+    reference_condition,
+    rna_path,
+    remove_contaminants,
+    contam_tag,
+    feature_cut,
+    go_analysis,
+    go_method,
+    go_organism,
+    go_ontology,
+    missingness_covariate,
+    extra_covariates,
+    dea_vs_mean,
+    recompute,
+    min_proteins_per_run,
+    pval_thresh,
+    fc_range,
+    rscript,
+    mx: dict | None = None,
 ) -> dict:
-    """Run the standard proteomics pipeline on a DIA-NN report.
+    """Steps 1 (clean) to 9 of :func:`run_pipeline` on an already-loaded report.
 
-    Parameters
-    ----------
-    report_path : str
-        Path to DIA-NN report (.parquet or .tsv).
-    output_dir : str
-        Root output directory; plots/ and tables/ subdirs are created.
-    run_metadata : dict or DataFrame or None
-        Explicit per-run metadata, bypassing substring matching.
-        Dict form: ``{run_name: {'batch': ..., 'condition': ...}}``.
-        DataFrame form: columns ``run``, ``batch``, ``condition`` (case-insensitive headers).
-        When provided, ``batch_substrings`` and ``condition_substrings`` are ignored.
-    batch_substrings : dict or None
-        ``{run_name_substring: batch_label}``. Longer substrings matched first.
-        ``None`` → single batch 'all', no batch correction term. With 2+
-        distinct batches, the alphabetically-first batch is the implicit
-        reference (absorbed into the intercept); the DEA design gets one
-        indicator column per *other* batch (n-1 columns for n batches),
-        not one per batch — including all n would be collinear with the
-        intercept.
-        Ignored when ``run_metadata`` is provided.
-    condition_substrings : dict or None
-        ``{run_name_substring: condition_label}``. Required for DEA unless ``run_metadata`` is provided.
-        Ignored when ``run_metadata`` is provided.
-    reference_condition : str or None
-        Reference condition for DEA. Required for DEA.
-
-    With fewer than two distinct (non-``'unknown'``) conditions — no
-    ``condition_substrings``/``run_metadata`` condition given, or exactly one
-    condition label across all runs — DEA, batch/missingness correction,
-    volcano plots, and GO enrichment are all skipped automatically (``dea``
-    and ``go_results`` come back empty). Quantification, QC, feature
-    selection, and PCA still run and are returned normally, so you always
-    get a usable quantified matrix even for a single-condition dataset.
-    contam_keywords : list or None
-        Run-name substrings excluded as blanks/washes (default DIA-NN set).
-    rna_path : str or None
-        Path to genes×samples RNA CSV for protein–RNA correlation.
-    remove_contaminants : bool
-        Remove contaminant-overlapping protein groups.
-    contam_tag : str
-        Substring identifying contaminant ``Protein.Group`` entries.
-        ``'auto'`` (default) detects the prefix present in the report, trying
-        ``'Cont_'`` (0602_Universal_Contaminants.fasta) then ``'cRAP'`` (older
-        camprotR database).  Pass an explicit tag to force one.  When the tag
-        matches nothing the step is skipped with a warning rather than running
-        as a silent no-op.
-    feature_cut : bool or int
-        ``True``  → smooth-min NaN threshold (``feature_cut_smooth_min``), computed
-        on the pre-quantification QC matrix.
-        ``int n`` → drop proteins missing in more than n runs (same QC matrix).
-        ``False`` → keep all detected proteins.
-        Quantification itself (limpa's ``dpc``/``dpcQuant``) always runs on every
-        QC-passed protein regardless of this setting; ``feature_cut`` only
-        controls which proteins survive into the returned/plotted matrices.
-    go_analysis : bool
-        Run GO enrichment.
-    go_method : str
-        ``'clusterprofiler-universe'`` (default) or ``'gseapy'``.
-    go_organism : str
-        Organism code: ``'hsapiens'``, ``'mmusculus'``, etc.
-    go_ontology : str
-        GO ontology for clusterProfiler: ``'BP'``, ``'CC'``, ``'MF'``, ``'ALL'``.
-    missingness_covariate : bool
-        Add per-run global missingness as a continuous covariate in the DEA design.
-    extra_covariates : dict or DataFrame or None
-        Additional continuous per-run covariates to add to the DEA design (and to
-        the returned ``corrected``/``corrected_se``, same mechanism as
-        ``missingness_covariate``/batch). Dict form: ``{run_name: {col: value, ...}}``.
-        DataFrame form: indexed by raw ``Run`` name (or with a ``run`` column),
-        one column per covariate; column names become ``Coef.<name>`` in the DEA
-        output directly, so name them accordingly (e.g. ``g2m_minus_s_score``).
-    dea_vs_mean : bool
-        ``False`` (default): all unique pairwise comparisons; keys ``'{cond}_vs_{ref}'``.
-        When ``reference_condition`` is also given, only comparisons against that
-        reference are computed (backwards-compatible single-reference mode).
-        ``True``: each condition vs mean of all others; keys ``'{cond}_vs_others'``.
-    recompute : bool
-        ``False`` (default): load the QC matrix from CSV cache in ``tables/`` if
-        available, skipping that step. ``True``: always recompute from raw data.
-        (Quantification itself is not cached — it always (re)runs, since it's
-        cheap relative to re-parsing/QC-filtering a large report.)
-    min_proteins_per_run : int
-        Minimum protein groups per run; runs below threshold are removed.
-    pval_thresh : float
-        P-value cutoff for DEA significance and GO gene selection.
-    fc_range : tuple
-        ``(min_abs_fc, max_abs_fc)`` window for selecting DE proteins.
-    rscript : str
-        Path to the ``Rscript`` executable used for limpa and GO enrichment.
-        Defaults to ``'Rscript'`` (resolved via PATH). Pass an absolute path
-        (e.g. ``'/usr/local/bin/Rscript'``) if the conda-env R lacks packages
-        that are installed in a system R.
-
-    Returns
-    -------
-    dict
-        ``pcadf_qc`` : pre-quantification QC matrix (``PG.MaxLFQ``-based, real
-        NaNs) — diagnostic only, not used for DEA.
-        ``pcadf`` : limpa-quantified protein matrix (natural log), uncorrected,
-        feature-cut. Complete (no NaNs).
-        ``se`` : per-cell standard errors matching ``pcadf``.
-        ``corrected`` / ``corrected_se`` : batch/missingness-corrected versions
-        of ``pcadf``/``se`` (uncertainty from the correction coefficients is
-        propagated into ``corrected_se`` via :func:`propagate_batch_correction_se`).
-        ``dea`` : ``dict[comparison_key, DataFrame]`` with standardised
-        ``Coef.cond`` / ``P.value.cond`` / ``adj.P.Val.cond`` / ``SE.cond`` columns.
-        ``go_results`` : ``dict[comparison_key, (up, down)]``.
-        ``mds`` : ``dict['quantified_uncorrected' | 'quantified_corrected', DataFrame]``
-        — SE-weighted MDS ("leading z-statistic") coordinates from
-        :func:`proteomeio.processing.run_limpa_mds`, one per PCA panel.
-        Empty if there are fewer than 3 runs.
-        ``protein_genes`` : per-protein annotation/QC (``NPeptides``, ``PropObs``)
-        from limpa's ``dpcQuant``.
-        ``peptide_quant`` / ``peptide_se`` : precursor-level quantities/SEs from
-        limpa's ``dpcImpute`` — not used elsewhere in this pipeline, provided for
-        manual/ad-hoc per-precursor inspection.
+    ``mx`` is ``None`` for a label-free report (or a channel-summed total,
+    which is label-free shaped). For a per-channel multiplexed report (output
+    of :func:`split_channels`, ``Run`` = ``"{MS.Run}#{Channel}"``,
+    ``Condition`` = ``"{condition}_{channel}"``) it holds
+    ``{'dea_channels': [...], 'channel_contrasts': (...)}`` and switches on:
+    MS-run-level run filtering, feature cut and missingness covariate; one
+    joint DE fit blocked on ``MS.Run`` with explicit channel contrasts.
     """
     plots_dir  = os.path.join(output_dir, 'plots')
     tables_dir = os.path.join(output_dir, 'tables')
@@ -386,10 +371,8 @@ def run_pipeline(
     os.makedirs(tables_dir, exist_ok=True)
 
     # ------------------------------------------------------------------
-    # 1. Load & clean
+    # 1. Clean (the report itself is loaded by run_pipeline)
     # ------------------------------------------------------------------
-    print('[1/11] Loading report...')
-    diann_report = fromreport(report_path, contamkw=contam_keywords)
     clean = cleanreport(diann_report)
     if remove_contaminants:
         tag = _resolve_contam_tag(clean, contam_tag)
@@ -507,8 +490,11 @@ def run_pipeline(
         fig = plot_pg_hist(counts)
         _save_fig(fig, os.path.join(plots_dir, 'qc_pg_hist.png'))
 
+        # Multiplexed: an MS run passes on its best channel and keeps or
+        # loses all its channels together (pulse-sparse channels don't drop it).
         fullprotdf, clean, _run_counts = filter_runs(
-            fullprotdf, clean, min_proteins=min_proteins_per_run
+            fullprotdf, clean, min_proteins=min_proteins_per_run,
+            group_col='MS.Run' if mx is not None else None,
         )
         if clean.empty:
             _max_pg = int(_run_counts['n_proteins'].max()) if not _run_counts.empty else 0
@@ -556,23 +542,33 @@ def run_pipeline(
     #    variance shrinkage sees the full protein set).
     # ------------------------------------------------------------------
     print('[4/9] Feature selection...')
-    fig = plot_runs_per_protein(pcadf)
+    # Multiplexed: feature cut and the missingness covariate are judged per
+    # MS run (protein present in any channel), not per channel-sample — the
+    # heavy channel's sparsity early in a pulse is biology (it tracks pulse
+    # time), and would otherwise drop proteins / be regressed out.
+    if mx is not None:
+        runid_to_ms = (fullprotdf.drop_duplicates('RunID')
+                       .set_index('RunID')['MS.Run'].reindex(pcadf.index))
+        pcadf_sel = pcadf.groupby(runid_to_ms).max()
+    else:
+        pcadf_sel = pcadf
+    fig = plot_runs_per_protein(pcadf_sel)
     _save_fig(fig, os.path.join(plots_dir, 'runs_per_protein.png'))
 
     if feature_cut is True:
         _pre_figs = set(plt.get_fignums())
-        proteins_to_keep = feature_cut_smooth_min(pcadf, plot=True)
+        proteins_to_keep = feature_cut_smooth_min(pcadf_sel, plot=True)
         for _fn in sorted(set(plt.get_fignums()) - _pre_figs):
             _save_fig(plt.figure(_fn),
                       os.path.join(plots_dir, 'feature_cut_smoothed_variance.png'))
     elif feature_cut is not False and isinstance(feature_cut, int):
         n = feature_cut
-        missing_counts = (pcadf.isna() | (pcadf == 0)).sum(axis=0)
+        missing_counts = (pcadf_sel.isna() | (pcadf_sel == 0)).sum(axis=0)
         proteins_to_keep = missing_counts[missing_counts <= n].index
         print(f'  Feature cut (missing > {n} runs): '
-              f'keeping {len(proteins_to_keep)}/{len(pcadf.columns)} proteins')
+              f'keeping {len(proteins_to_keep)}/{len(pcadf_sel.columns)} proteins')
     else:
-        proteins_to_keep = pcadf.columns
+        proteins_to_keep = pcadf_sel.columns
 
     pcadf_fc = pcadf[proteins_to_keep]
 
@@ -608,7 +604,10 @@ def run_pipeline(
     # QC-stage pcadf (RunID-indexed) — used both for the design matrix
     # (remapped to raw Run) and for batch/missingness correction below
     # (kept RunID-indexed).
-    run_miss = (pcadf.isna() | (pcadf == 0)).mean(axis=1).rename('global_missingness')
+    run_miss = (pcadf_sel.isna() | (pcadf_sel == 0)).mean(axis=1).rename('global_missingness')
+    if mx is not None:
+        # MS-run-level missingness, broadcast to each channel-sample (RunID).
+        run_miss = runid_to_ms.map(run_miss).rename('global_missingness')
     run_miss_by_run = run_miss.rename(index=lambda rid: runid_to_run_map.get(rid, rid))
 
     cov_frame = pd.DataFrame(index=sorted(run_meta_df.index))
@@ -656,8 +655,25 @@ def run_pipeline(
 
     contrast_groups: list[dict] = []
     group_focals: dict[str, list[tuple[str, str]]] = {}
+    mx_contrasts: list[str] = []
 
-    if len(_meaningful_conditions) < 2:
+    if mx is not None:
+        print('[5/9] Building per-channel design + contrasts (blocked on MS run)...')
+        sample_meta = clean.drop_duplicates('Run').set_index('Run')
+        if 'Time' in sample_meta.columns:
+            _nt = sample_meta.groupby('BioCondition')['Time'].nunique()
+            if (_nt > 1).any():
+                print('  Warning: pulse time varies within condition(s) '
+                      f'{_nt[_nt > 1].index.tolist()}; per-channel DE pools those '
+                      'time points. Fold time into the condition labels to compare '
+                      'like with like (turnover fitting uses time separately).')
+        contrast_groups, mx_contrasts = _channel_contrast_groups(
+            cov_frame, sample_meta, mx['dea_channels'], mx['channel_contrasts'],
+            reference_condition=reference_condition, dea_vs_mean=dea_vs_mean,
+        )
+        if not contrast_groups:
+            print('  No estimable channel contrasts; quantifying without DEA...')
+    elif len(_meaningful_conditions) < 2:
         print(f'[5/9] Fewer than 2 conditions defined ({_meaningful_conditions}); '
               f'quantifying without DEA...')
     else:
@@ -826,7 +842,18 @@ def run_pipeline(
     # 8. DE results, volcano plots, GO enrichment
     # ------------------------------------------------------------------
     dea: dict[str, pd.DataFrame] = {}
-    for group in contrast_groups:
+    if mx is not None and contrast_groups:
+        full_df = limpa_result['dea'][contrast_groups[0]['name']]
+        _other = set(mx_contrasts)
+        for key in mx_contrasts:
+            cond_df = _extract_cond(full_df, key)
+            cond_df = cond_df.drop(columns=[f'Coef.{k}' for k in _other - {key}
+                                            if f'Coef.{k}' in cond_df.columns])
+            dea[key] = cond_df.loc[cond_df.index.intersection(proteins_to_keep)]
+        contrast_groups_for_keys = []
+    else:
+        contrast_groups_for_keys = contrast_groups
+    for group in contrast_groups_for_keys:
         full_df = limpa_result['dea'][group['name']]
         for focal, ref in group_focals[group['name']]:
             key = f'{focal}_vs_others' if dea_vs_mean else f'{focal}_vs_{ref}'
@@ -925,7 +952,16 @@ def run_pipeline(
     missing_mask = pcadf.isna().reindex(index=corrected_fc.index, columns=corrected_fc.columns)
 
     print(f'Done. Outputs in: {output_dir}')
+    extra_out = {}
+    if mx is not None:
+        _cols = [c for c in ['MS.Run', 'Channel', 'BioCondition', 'Batch', 'Condition', 'Time']
+                 if c in clean.columns]
+        samples = clean.drop_duplicates('Run').set_index('Run')[_cols]
+        samples = samples.rename(index=run_to_runid_map).reindex(quant.index)
+        samples.index.name = 'RunID'
+        extra_out['samples'] = samples
     return {
+        **extra_out,
         'pcadf_qc':      pcadf,
         'pcadf':         quant_fc,
         'se':            quant_se_fc,
@@ -939,6 +975,490 @@ def run_pipeline(
         'peptide_quant': peptide_quant,
         'peptide_se':    peptide_se,
     }
+
+
+def run_pipeline(
+    report_path: str,
+    output_dir: str,
+    *,
+    # Explicit per-run metadata (overrides substring matching when provided)
+    run_metadata: Union[dict, pd.DataFrame, None] = None,
+    # Metadata via index substrings — dicts of {run_name_substring: label}.
+    # Longer substrings matched first to handle overlapping names.
+    # batch_substrings=None → single 'all' batch, no batch term in limma.
+    batch_substrings: dict | None = None,
+    condition_substrings: dict | None = None,
+    reference_condition: str | None = None,
+    contam_keywords: list | None = None,
+    rna_path: str | None = None,
+    # Step toggles
+    remove_contaminants: bool = True,
+    contam_tag: str = 'auto',
+    feature_cut: Union[bool, int] = True,
+    go_analysis: bool = True,
+    # Method choices
+    go_method: str = 'clusterprofiler-universe', # 'clusterprofiler-universe' | 'gseapy'
+    go_organism: str = 'hsapiens',
+    go_ontology: str = 'BP',
+    # DEA (limpa dpcDE)
+    missingness_covariate: bool = True,
+    extra_covariates: Union[dict, pd.DataFrame, None] = None,
+    dea_vs_mean: bool = False,
+    # Caching
+    recompute: bool = False,
+    # QC
+    min_proteins_per_run: int = 2000,
+    # DE / GO thresholds
+    pval_thresh: float = 0.01,
+    fc_range: tuple = (1.0, 6.0),
+    rscript: str = 'Rscript',
+    # Multiplexed (SILAC / plexDIA) reports — ignored for label-free reports
+    channels: list | None = None,
+    sum_channels: list | None = None,
+    normalize_channel: str | None = None,
+    channel_qval: float = 0.01,
+    channel_contrasts: tuple = ('within', 'interaction', 'between'),
+    turnover: dict | None = None,
+) -> dict:
+    """Run the standard proteomics pipeline on a DIA-NN report.
+
+    Parameters
+    ----------
+    report_path : str
+        Path to DIA-NN report (.parquet or .tsv).
+    output_dir : str
+        Root output directory; plots/ and tables/ subdirs are created.
+    run_metadata : dict or DataFrame or None
+        Explicit per-run metadata, bypassing substring matching.
+        Dict form: ``{run_name: {'batch': ..., 'condition': ...}}``.
+        DataFrame form: columns ``run``, ``batch``, ``condition`` (case-insensitive headers).
+        Either form may add a numeric ``time`` (pulse duration) per run, used
+        by ``turnover`` for multiplexed reports.
+        When provided, ``batch_substrings`` and ``condition_substrings`` are ignored.
+    batch_substrings : dict or None
+        ``{run_name_substring: batch_label}``. Longer substrings matched first.
+        ``None`` → single batch 'all', no batch correction term. With 2+
+        distinct batches, the alphabetically-first batch is the implicit
+        reference (absorbed into the intercept); the DEA design gets one
+        indicator column per *other* batch (n-1 columns for n batches),
+        not one per batch — including all n would be collinear with the
+        intercept.
+        Ignored when ``run_metadata`` is provided.
+    condition_substrings : dict or None
+        ``{run_name_substring: condition_label}``. Required for DEA unless ``run_metadata`` is provided.
+        Ignored when ``run_metadata`` is provided.
+    reference_condition : str or None
+        Reference condition for DEA. Required for DEA.
+
+    With fewer than two distinct (non-``'unknown'``) conditions — no
+    ``condition_substrings``/``run_metadata`` condition given, or exactly one
+    condition label across all runs — DEA, batch/missingness correction,
+    volcano plots, and GO enrichment are all skipped automatically (``dea``
+    and ``go_results`` come back empty). Quantification, QC, feature
+    selection, and PCA still run and are returned normally, so you always
+    get a usable quantified matrix even for a single-condition dataset.
+    contam_keywords : list or None
+        Run-name substrings excluded as blanks/washes (default DIA-NN set).
+    rna_path : str or None
+        Path to genes×samples RNA CSV for protein–RNA correlation.
+    remove_contaminants : bool
+        Remove contaminant-overlapping protein groups.
+    contam_tag : str
+        Substring identifying contaminant ``Protein.Group`` entries.
+        ``'auto'`` (default) detects the prefix present in the report, trying
+        ``'Cont_'`` (0602_Universal_Contaminants.fasta) then ``'cRAP'`` (older
+        camprotR database).  Pass an explicit tag to force one.  When the tag
+        matches nothing the step is skipped with a warning rather than running
+        as a silent no-op.
+    feature_cut : bool or int
+        ``True``  → smooth-min NaN threshold (``feature_cut_smooth_min``), computed
+        on the pre-quantification QC matrix.
+        ``int n`` → drop proteins missing in more than n runs (same QC matrix).
+        ``False`` → keep all detected proteins.
+        Quantification itself (limpa's ``dpc``/``dpcQuant``) always runs on every
+        QC-passed protein regardless of this setting; ``feature_cut`` only
+        controls which proteins survive into the returned/plotted matrices.
+    go_analysis : bool
+        Run GO enrichment.
+    go_method : str
+        ``'clusterprofiler-universe'`` (default) or ``'gseapy'``.
+    go_organism : str
+        Organism code: ``'hsapiens'``, ``'mmusculus'``, etc.
+    go_ontology : str
+        GO ontology for clusterProfiler: ``'BP'``, ``'CC'``, ``'MF'``, ``'ALL'``.
+    missingness_covariate : bool
+        Add per-run global missingness as a continuous covariate in the DEA design.
+    extra_covariates : dict or DataFrame or None
+        Additional continuous per-run covariates to add to the DEA design (and to
+        the returned ``corrected``/``corrected_se``, same mechanism as
+        ``missingness_covariate``/batch). Dict form: ``{run_name: {col: value, ...}}``.
+        DataFrame form: indexed by raw ``Run`` name (or with a ``run`` column),
+        one column per covariate; column names become ``Coef.<name>`` in the DEA
+        output directly, so name them accordingly (e.g. ``g2m_minus_s_score``).
+    dea_vs_mean : bool
+        ``False`` (default): all unique pairwise comparisons; keys ``'{cond}_vs_{ref}'``.
+        When ``reference_condition`` is also given, only comparisons against that
+        reference are computed (backwards-compatible single-reference mode).
+        ``True``: each condition vs mean of all others; keys ``'{cond}_vs_others'``.
+    recompute : bool
+        ``False`` (default): load the QC matrix from CSV cache in ``tables/`` if
+        available, skipping that step. ``True``: always recompute from raw data.
+        (Quantification itself is not cached — it always (re)runs, since it's
+        cheap relative to re-parsing/QC-filtering a large report.)
+    min_proteins_per_run : int
+        Minimum protein groups per run; runs below threshold are removed.
+    pval_thresh : float
+        P-value cutoff for DEA significance and GO gene selection.
+    fc_range : tuple
+        ``(min_abs_fc, max_abs_fc)`` window for selecting DE proteins.
+    rscript : str
+        Path to the ``Rscript`` executable used for limpa and GO enrichment.
+        Defaults to ``'Rscript'`` (resolved via PATH). Pass an absolute path
+        (e.g. ``'/usr/local/bin/Rscript'``) if the conda-env R lacks packages
+        that are installed in a system R.
+
+    channels : list or None
+        Multiplexed reports only: channels to analyse (default: all found in
+        ``Channel``). Their order sets the direction of channel contrasts
+        (later over earlier, e.g. L, M, H gives ``H_vs_M``).
+    sum_channels : list or None
+        Channels to add together (unlogged, per precursor) into a
+        total-protein report, analysed exactly like a label-free report under
+        ``output_dir/total/`` — e.g. ``['M', 'H']`` for pulsed SILAC. A
+        channel missing for a precursor counts as 0 and ``Channel.Q.Value``
+        is not applied to the sum. ``None``: no total.
+    normalize_channel : str or None
+        Spike-in / reference channel. When set, precursor quantities are
+        rebuilt from un-normalised ``Precursor.Quantity`` and every channel
+        of a run is shifted by that run's offset in this channel only
+        (:func:`proteomeio.processing.normalize_to_channel`). The channel is
+        still quantified but left out of DE contrasts. ``None``: DIA-NN's
+        ``Precursor.Normalised`` (its ``--channel-run-norm`` /
+        ``--channel-spec-norm``) is used as-is.
+    channel_qval : float
+        ``Channel.Q.Value`` cutoff for the per-channel analysis.
+    channel_contrasts : tuple
+        Per-channel DE contrasts, any of ``'within'`` (conditions within a
+        channel), ``'interaction'`` (change in a channel ratio between
+        conditions) and ``'between'`` (channels within a condition). All are
+        estimated from one joint limpa fit with the MS run as a blocking
+        factor; channels act as an extra condition axis
+        (``Condition = '{condition}_{channel}'``).
+    turnover : dict or None
+        ``{'new': 'H', 'old': 'M'}`` (either side may be a list of channels):
+        compute fraction new = new / (new + old) per MS run and protein and
+        fit ``1 - exp(-k t)`` per protein and condition. Requires a numeric
+        ``time`` per run in ``run_metadata`` (one pulse time is enough);
+        results go to ``output_dir/turnover/``. Only measured values are
+        used: a run's fraction for a protein needs the protein observed in
+        both the new and old channels of that run (``Channel.Q.Value``-passing,
+        i.e. not limpa-imputed). Optional keys: ``'use_imputed': True`` to
+        use limpa's complete (imputed) matrix instead; ``'min_points'``
+        (default 3) runs with a measured fraction per protein/condition;
+        ``'min_times'`` (default 1) distinct pulse times;
+        ``'doubling_time'`` or ``'growth_rate'`` (float, or dict per
+        condition; time units as ``time``; or ``'estimate'`` /
+        ``'estimate_by_condition'`` to infer it from the lower edge of the
+        turnover-rate distribution with
+        :func:`proteomeio.processing.estimate_growth_rate`) to also derive steady-state
+        degradation ``k_deg = k - ln2/doubling_time`` and synthesis
+        ``k_syn = k * abundance(new + old)``
+        (:func:`proteomeio.processing.turnover_rates`), compared between
+        conditions with :func:`proteomeio.processing.compare_rates`.
+
+    Returns
+    -------
+    dict
+        **Multiplexed reports** (two or more channels in ``Channel``) return
+        ``{'channels': <per-channel results, keys below plus 'samples'>,
+        'total': <keys below> or None, 'turnover': dict or None,
+        'channel_info': dict}``. Label-free reports return:
+
+        ``pcadf_qc`` : pre-quantification QC matrix (``PG.MaxLFQ``-based, real
+        NaNs) — diagnostic only, not used for DEA.
+        ``pcadf`` : limpa-quantified protein matrix (natural log), uncorrected,
+        feature-cut. Complete (no NaNs).
+        ``se`` : per-cell standard errors matching ``pcadf``.
+        ``corrected`` / ``corrected_se`` : batch/missingness-corrected versions
+        of ``pcadf``/``se`` (uncertainty from the correction coefficients is
+        propagated into ``corrected_se`` via :func:`propagate_batch_correction_se`).
+        ``dea`` : ``dict[comparison_key, DataFrame]`` with standardised
+        ``Coef.cond`` / ``P.value.cond`` / ``adj.P.Val.cond`` / ``SE.cond`` columns.
+        ``go_results`` : ``dict[comparison_key, (up, down)]``.
+        ``mds`` : ``dict['quantified_uncorrected' | 'quantified_corrected', DataFrame]``
+        — SE-weighted MDS ("leading z-statistic") coordinates from
+        :func:`proteomeio.processing.run_limpa_mds`, one per PCA panel.
+        Empty if there are fewer than 3 runs.
+        ``protein_genes`` : per-protein annotation/QC (``NPeptides``, ``PropObs``)
+        from limpa's ``dpcQuant``.
+        ``peptide_quant`` / ``peptide_se`` : precursor-level quantities/SEs from
+        limpa's ``dpcImpute`` — not used elsewhere in this pipeline, provided for
+        manual/ad-hoc per-precursor inspection.
+    """
+    print('[1/11] Loading report...')
+    diann_report = fromreport(report_path, contamkw=contam_keywords)
+
+    common = dict(
+        reference_condition=reference_condition, rna_path=rna_path,
+        remove_contaminants=remove_contaminants, contam_tag=contam_tag,
+        feature_cut=feature_cut, go_analysis=go_analysis, go_method=go_method,
+        go_organism=go_organism, go_ontology=go_ontology,
+        missingness_covariate=missingness_covariate,
+        extra_covariates=extra_covariates, dea_vs_mean=dea_vs_mean,
+        recompute=recompute, min_proteins_per_run=min_proteins_per_run,
+        pval_thresh=pval_thresh, fc_range=fc_range, rscript=rscript,
+    )
+
+    found = detect_channels(diann_report)
+    if len(found) < 2:
+        if any(v is not None for v in (channels, sum_channels, normalize_channel, turnover)):
+            print('  Warning: report is not multiplexed (no Channel values); '
+                  'channel options ignored.')
+        return _analyze(
+            diann_report, output_dir,
+            run_metadata=run_metadata, batch_substrings=batch_substrings,
+            condition_substrings=condition_substrings, **common,
+        )
+
+    return _run_multiplex(
+        diann_report, output_dir, found,
+        channels=channels, sum_channels=sum_channels,
+        normalize_channel=normalize_channel, channel_qval=channel_qval,
+        channel_contrasts=channel_contrasts, turnover=turnover,
+        run_metadata=run_metadata, batch_substrings=batch_substrings,
+        condition_substrings=condition_substrings, common=common,
+    )
+
+
+def _resolve_ms_metadata(runs, run_metadata, batch_substrings, condition_substrings):
+    """Per-MS-run metadata, same rules as label-free step 2.
+
+    Returns a DataFrame indexed by run with ``batch``, ``condition`` and,
+    when given, ``time``. Runs absent from *run_metadata* are left out.
+    """
+    if run_metadata is not None:
+        if batch_substrings is not None or condition_substrings is not None:
+            print('  Warning: run_metadata provided; batch_substrings/condition_substrings ignored.')
+        if isinstance(run_metadata, pd.DataFrame):
+            md = run_metadata.copy()
+            md.columns = [str(c).lower() for c in md.columns]
+            md = md.set_index(md['run'].astype(str))
+        else:
+            md = pd.DataFrame.from_dict(run_metadata, orient='index')
+            md.columns = [str(c).lower() for c in md.columns]
+            md.index = md.index.astype(str)
+        cols = ['batch', 'condition'] + (['time'] if 'time' in md.columns else [])
+        md = md[cols].reindex([str(r) for r in runs])
+        md.index = list(runs)
+        dropped = md.index[md['batch'].isna()].tolist()
+        if dropped:
+            print(f'  Dropping {len(dropped)} run(s) with no metadata assignment.')
+        md = md[md['batch'].notna()]
+        if 'condition' in md.columns:
+            md['condition'] = md['condition'].fillna('unknown')
+        return md
+
+    batch_labels = (_match_substrings(runs, batch_substrings)
+                    if batch_substrings is not None else {r: 'all' for r in runs})
+    unmatched = [r for r, v in batch_labels.items() if v is None]
+    if unmatched:
+        raise ValueError(f'No batch substring matched these runs: {unmatched[:5]}')
+    cond_labels = (_match_substrings(runs, condition_substrings)
+                   if condition_substrings is not None else {r: 'unknown' for r in runs})
+    unmatched = [r for r, v in cond_labels.items() if v is None]
+    if unmatched:
+        raise ValueError(f'No condition substring matched these runs: {unmatched[:5]}')
+    return pd.DataFrame({'batch': pd.Series(batch_labels), 'condition': pd.Series(cond_labels)})
+
+
+def _run_multiplex(diann_report, output_dir, found, *, channels, sum_channels,
+                   normalize_channel, channel_qval, channel_contrasts, turnover,
+                   run_metadata, batch_substrings, condition_substrings, common):
+    """Multiplexed (SILAC / plexDIA) branch of :func:`run_pipeline`."""
+    os.makedirs(output_dir, exist_ok=True)
+    keep = list(channels) if channels else list(found)
+    for name, chs in [('channels', keep), ('sum_channels', sum_channels or []),
+                      ('normalize_channel', [normalize_channel] if normalize_channel else [])]:
+        bad = [c for c in chs if c not in found]
+        if bad:
+            raise ValueError(f'{name} {bad} not in the report (channels present: {found})')
+    dea_channels = [c for c in keep if c != normalize_channel]
+    print(f'  Multiplexed report: channels {found}; analysing {keep}'
+          + (f'; normalising on {normalize_channel!r}' if normalize_channel else '')
+          + (f'; total = {"+".join(sum_channels)}' if sum_channels else ''))
+
+    results = {'channels': None, 'total': None, 'turnover': None,
+               'channel_info': {'found': found, 'analysed': keep,
+                                'dea_channels': dea_channels,
+                                'sum_channels': sum_channels,
+                                'normalize_channel': normalize_channel}}
+
+    if normalize_channel:
+        diann_report, shifts = normalize_to_channel(
+            diann_report, normalize_channel, channel_qval=channel_qval)
+        shifts.to_csv(os.path.join(output_dir, 'channel_normalization_shifts.csv'))
+        results['channel_info']['normalization_shifts'] = shifts
+
+    ms_runs = diann_report['Run'].unique()
+    ms_meta = _resolve_ms_metadata(ms_runs, run_metadata, batch_substrings,
+                                   condition_substrings)
+
+    # Total protein: a label-free-shaped report, analysed exactly as one.
+    if sum_channels:
+        print('\n=== Total protein (' + '+'.join(sum_channels) + ') ===')
+        total_report = sum_channels_report(diann_report, list(sum_channels))
+        results['total'] = _analyze(
+            total_report, os.path.join(output_dir, 'total'),
+            run_metadata=run_metadata, batch_substrings=batch_substrings,
+            condition_substrings=condition_substrings, **common,
+        )
+
+    # Per channel: each (MS run, channel) is a sample; Condition gets the
+    # channel as an extra axis. Batch / time / covariates are per MS run.
+    print('\n=== Per-channel ===')
+    ch_report = split_channels(diann_report, keep, channel_qval=channel_qval)
+    ch_report = ch_report[ch_report['MS.Run'].isin(ms_meta.index)].copy()
+    ch_report['BioCondition'] = ch_report['MS.Run'].map(ms_meta['condition'])
+    sample_meta = {}
+    for r, row in ms_meta.iterrows():
+        for ch in keep:
+            meta = {'batch': row['batch'], 'condition': f'{row["condition"]}_{ch}'}
+            if 'time' in ms_meta.columns:
+                meta['time'] = row['time']
+            sample_meta[f'{r}{CHANNEL_SEP}{ch}'] = meta
+
+    ch_common = dict(common)
+    extra = common['extra_covariates']
+    if extra is not None:
+        if isinstance(extra, dict):
+            extra_df = pd.DataFrame.from_dict(extra, orient='index')
+        else:
+            extra_df = extra.copy()
+            lower = {c: 'run' for c in extra_df.columns if str(c).lower() == 'run'}
+            extra_df = extra_df.rename(columns=lower)
+            if 'run' in extra_df.columns:
+                extra_df = extra_df.set_index('run')
+        ch_common['extra_covariates'] = pd.DataFrame(
+            {s: extra_df.loc[s.rsplit(CHANNEL_SEP, 1)[0]] for s in sample_meta
+             if s.rsplit(CHANNEL_SEP, 1)[0] in extra_df.index}
+        ).T
+
+    results['channels'] = _analyze(
+        ch_report, os.path.join(output_dir, 'channels'),
+        run_metadata=sample_meta, batch_substrings=None, condition_substrings=None,
+        mx={'dea_channels': dea_channels, 'channel_contrasts': tuple(channel_contrasts)},
+        **ch_common,
+    )
+
+    if turnover:
+        if 'time' not in ms_meta.columns or ms_meta['time'].isna().all():
+            print('  Turnover skipped: no numeric `time` in run_metadata.')
+        else:
+            results['turnover'] = _run_turnover(
+                results['channels'], ms_meta, turnover,
+                os.path.join(output_dir, 'turnover'),
+                reference_condition=common['reference_condition'],
+                pval_thresh=common['pval_thresh'],
+            )
+    return results
+
+
+def _run_turnover(ch_res, ms_meta, turnover, out_dir, reference_condition=None,
+                  pval_thresh=0.05, n_example=12):
+    """Fraction new, per-protein turnover fits and condition comparisons."""
+    print('\n=== Turnover ===')
+    os.makedirs(out_dir, exist_ok=True)
+    use_imputed = bool(turnover.get('use_imputed', False))
+    observed = ~ch_res['missing_mask'].fillna(True).astype(bool)
+    frac, frac_se = fraction_new(ch_res['pcadf'], ch_res['se'], ch_res['samples'],
+                                 turnover['new'], turnover['old'],
+                                 observed=observed, use_imputed=use_imputed)
+    n_cells = frac.notna().sum().sum()
+    print(f'  Fraction new from {"limpa-imputed + measured" if use_imputed else "measured"} '
+          f'values: {n_cells}/{frac.size} run x protein cells '
+          f'({(frac.notna().any()).sum()} proteins in >= 1 run)')
+    time = ms_meta['time'].astype(float)
+    cond = ms_meta['condition']
+    frac.to_csv(os.path.join(out_dir, 'fraction_new.csv'))
+    frac_se.to_csv(os.path.join(out_dir, 'fraction_new_se.csv'))
+
+    fits = fit_turnover(frac, frac_se, time, cond,
+                        min_points=turnover.get('min_points', 3),
+                        min_times=turnover.get('min_times', 1))
+    fits.to_csv(os.path.join(out_dir, 'turnover_fits.tsv'), sep='\t', index=False)
+    n_ok = fits['k'].notna().sum()
+    print(f'  Fitted k for {n_ok}/{len(fits)} protein x condition combinations')
+
+    conds = sorted(fits['condition'].dropna().unique())
+    pairs = None
+    if reference_condition and reference_condition in conds:
+        pairs = [(c, reference_condition) for c in conds if c != reference_condition]
+    comparisons = compare_turnover(fits, pairs) if len(conds) > 1 else {}
+    for key, cmp_df in comparisons.items():
+        cmp_df.to_csv(os.path.join(out_dir, f'turnover_{key}.tsv'), sep='\t')
+        focal, ref = key.split('_vs_', 1)
+        _save_fig(plot_turnover_k_scatter(cmp_df, focal, ref, pval_thresh=pval_thresh),
+                  os.path.join(out_dir, f'turnover_k_{key}.png'))
+        print(f'  {key}: {(cmp_df["adj.P.Val"] < pval_thresh).sum()} proteins with '
+              f'adj.P < {pval_thresh}')
+
+    if comparisons:
+        first = next(iter(comparisons.values()))
+        examples = first['P.value'].dropna().sort_values().index[:n_example].tolist()
+    else:
+        examples = (fits.dropna(subset=['k']).sort_values('n_points', ascending=False)
+                    ['Protein.Group'].drop_duplicates().head(n_example).tolist())
+    if examples:
+        _save_fig(plot_turnover_curves(frac, frac_se, time, cond, fits, examples),
+                  os.path.join(out_dir, 'turnover_curves.png'))
+
+    # Steady-state synthesis / degradation, when a growth rate is given.
+    rates, rate_comparisons, growth_estimate = None, {}, None
+    growth = {k: turnover[k] for k in ('growth_rate', 'doubling_time')
+              if turnover.get(k) is not None}
+    if len(growth) > 1:
+        raise ValueError("turnover: give only one of 'growth_rate', 'doubling_time'")
+    if growth and isinstance(next(iter(growth.values())), str):
+        how = next(iter(growth.values()))
+        if how not in ('estimate', 'estimate_by_condition'):
+            raise ValueError(f"turnover growth {how!r}: use a number, a per-condition dict, "
+                             "'estimate' or 'estimate_by_condition'")
+        growth_estimate = estimate_growth_rate(fits, by_condition=(how == 'estimate_by_condition'))
+        growth_estimate.to_csv(os.path.join(out_dir, 'growth_rate_estimate.tsv'),
+                               sep='\t', index=False)
+        _save_fig(plot_growth_rate_fit(fits, growth_estimate),
+                  os.path.join(out_dir, 'growth_rate_fit.png'))
+        for _, e in growth_estimate.iterrows():
+            print(f'  Growth rate from k distribution ({e["condition"]}): {e["growth_rate"]:.4g} '
+                  f'[{e["growth_rate_lo"]:.4g}, {e["growth_rate_hi"]:.4g}] -> doubling time '
+                  f'{e["doubling_time"]:.3g} [{e["doubling_time_lo"]:.3g}, '
+                  f'{e["doubling_time_hi"]:.3g}]; stable fraction {e["pi_stable"]:.2f}')
+        mu = growth_estimate.set_index('condition')['growth_rate']
+        growth = {'growth_rate': float(mu['all']) if how == 'estimate' else mu.to_dict()}
+    if growth:
+        new = [turnover['new']] if isinstance(turnover['new'], str) else list(turnover['new'])
+        old = [turnover['old']] if isinstance(turnover['old'], str) else list(turnover['old'])
+        rates = turnover_rates(fits, ch_res['pcadf'], ch_res['se'], ch_res['samples'], cond,
+                               channels=new + old, observed=observed,
+                               use_imputed=use_imputed,
+                               min_points=turnover.get('min_points', 3), **growth)
+        rates.to_csv(os.path.join(out_dir, 'turnover_rates.tsv'), sep='\t', index=False)
+        ok = rates.dropna(subset=['k_deg', 'k_syn'])
+        print(f'  Steady-state rates ({", ".join(f"{k}={v}" for k, v in growth.items())}): '
+              f'k_deg and k_syn for {len(ok)} protein x condition combinations; '
+              f'{(ok["k_deg"] <= 0).sum()} with k_deg <= 0 (turnover <= dilution)')
+        _save_fig(plot_synthesis_degradation(rates),
+                  os.path.join(out_dir, 'synthesis_degradation.png'))
+        if len(conds) > 1:
+            rate_comparisons = compare_rates(rates, pairs)
+            for key, cmp_df in rate_comparisons.items():
+                cmp_df.to_csv(os.path.join(out_dir, f'rates_{key}.tsv'), sep='\t')
+                print(f'  {key}: {(cmp_df["deg_adj.P.Val"] < pval_thresh).sum()} degradation, '
+                      f'{(cmp_df["syn_adj.P.Val"] < pval_thresh).sum()} synthesis '
+                      f'differences with adj.P < {pval_thresh}')
+    return {'fraction_new': frac, 'fraction_new_se': frac_se, 'fits': fits,
+            'comparisons': comparisons, 'rates': rates,
+            'rate_comparisons': rate_comparisons, 'growth_estimate': growth_estimate}
 
 
 # ---------------------------------------------------------------------------
@@ -972,6 +1492,16 @@ def _parse_feature_cut(value: str) -> Union[bool, int]:
         )
 
 
+def _parse_growth(value: str):
+    if value in ('estimate', 'estimate_by_condition'):
+        return value
+    return float(value)
+
+
+def _parse_list(value: str) -> list:
+    return [v.strip() for v in value.split(',') if v.strip()]
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description='Run the proteomeio pipeline on a DIA-NN report.',
@@ -982,7 +1512,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # Metadata
     p.add_argument('--metadata-csv', default=None, metavar='PATH',
-                   help='CSV with columns run,batch,condition (one row per run). '
+                   help='CSV with columns run,batch,condition (one row per run), '
+                        'plus optional numeric time (SILAC pulse duration). '
                         'Supersedes --batch/--condition substring flags.')
     p.add_argument('--batch', dest='batch', metavar='SUBSTR=LABEL',
                    action='append',
@@ -1040,12 +1571,47 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Minimum |log2FC| for DE gene selection.')
     p.add_argument('--fc-max', type=float, default=6.0,
                    help='Maximum |log2FC| for DE gene selection.')
+
+    # Multiplexed (SILAC / plexDIA) reports; ignored for label-free reports
+    mx = p.add_argument_group('multiplexed reports (SILAC / plexDIA)')
+    mx.add_argument('--channels', type=_parse_list, default=None, metavar='L,M,H',
+                    help='Channels to analyse, in contrast order (default: all).')
+    mx.add_argument('--sum-channels', type=_parse_list, default=None, metavar='M,H',
+                    help='Channels added together into a total-protein analysis.')
+    mx.add_argument('--normalize-channel', default=None, metavar='CH',
+                    help='Spike-in channel used (alone) for run normalisation.')
+    mx.add_argument('--channel-qvalue', dest='channel_qval', type=float, default=0.01,
+                    help='Channel.Q.Value cutoff for the per-channel analysis.')
+    mx.add_argument('--channel-contrasts', type=_parse_list,
+                    default=['within', 'interaction', 'between'],
+                    metavar='within,interaction,between',
+                    help='Per-channel DE contrast kinds.')
+    mx.add_argument('--turnover-new', default=None, metavar='CH[,CH]',
+                    help='New-protein channel(s) for turnover (needs a time column '
+                         'in --metadata-csv).')
+    mx.add_argument('--turnover-old', default=None, metavar='CH[,CH]',
+                    help='Pre-existing-protein channel(s) for turnover.')
+    mx.add_argument('--doubling-time', type=_parse_growth, default=None,
+                    metavar='T|estimate|estimate_by_condition',
+                    help='Cell doubling time (same units as time) for steady-state '
+                         'synthesis/degradation rates from the turnover fits; '
+                         '"estimate" infers it from the turnover-rate distribution.')
+    mx.add_argument('--turnover-use-imputed', action='store_true', default=False,
+                    help='Compute fraction new from limpa-imputed values too '
+                         '(default: measured values only).')
     return p
 
 
 if __name__ == '__main__':
     parser = _build_parser()
     args = parser.parse_args()
+
+    if bool(args.turnover_new) != bool(args.turnover_old):
+        parser.error('--turnover-new and --turnover-old must be given together')
+    _turnover = ({'new': _parse_list(args.turnover_new), 'old': _parse_list(args.turnover_old),
+                  'use_imputed': args.turnover_use_imputed,
+                  'doubling_time': args.doubling_time}
+                 if args.turnover_new else None)
 
     _run_metadata = None
     if args.metadata_csv:
@@ -1075,15 +1641,32 @@ if __name__ == '__main__':
         pval_thresh=args.pval_thresh,
         fc_range=(args.fc_min, args.fc_max),
         rscript=args.rscript,
+        channels=args.channels,
+        sum_channels=args.sum_channels,
+        normalize_channel=args.normalize_channel,
+        channel_qval=args.channel_qval,
+        channel_contrasts=tuple(args.channel_contrasts),
+        turnover=_turnover,
     )
 
     # Summary
-    print('\n--- Results summary ---')
-    print(f'Proteins (pcadf):   {results["pcadf"].shape[1]}')
-    print(f'Runs:               {results["pcadf"].shape[0]}')
-    if results['dea']:
-        for cond, ldf in results['dea'].items():
-            print(f'DEA ({cond}): {len(ldf)} proteins tested')
-    if results['go_results']:
-        for cond, (up, down) in results['go_results'].items():
-            print(f'GO ({cond}): {len(up)} up, {len(down)} down terms')
+    def _summary(res, label=''):
+        print(f'\n--- Results summary{label} ---')
+        print(f'Proteins (pcadf):   {res["pcadf"].shape[1]}')
+        print(f'Runs:               {res["pcadf"].shape[0]}')
+        if res['dea']:
+            for cond, ldf in res['dea'].items():
+                print(f'DEA ({cond}): {len(ldf)} proteins tested')
+        if res['go_results']:
+            for cond, (up, down) in res['go_results'].items():
+                print(f'GO ({cond}): {len(up)} up, {len(down)} down terms')
+
+    if 'channel_info' in results:
+        _summary(results['channels'], ' (per channel)')
+        if results['total'] is not None:
+            _summary(results['total'], ' (total)')
+        if results['turnover'] is not None:
+            _fits = results['turnover']['fits']
+            print(f'\nTurnover: k fitted for {_fits["k"].notna().sum()} protein x condition')
+    else:
+        _summary(results)

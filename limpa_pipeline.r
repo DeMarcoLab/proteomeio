@@ -25,6 +25,16 @@
 #                                  focal condition coefficients for this
 #                                  group; these get adj.P.Val.<name> and
 #                                  SE.<name> columns appended.
+#                    block_csv     - (optional column; empty/NA = none) CSV
+#                                    of Run -> block id, passed to
+#                                    dpcDE(..., block=) (e.g. the MS run of
+#                                    each channel-sample in multiplexed data).
+#                    contrasts_csv - (optional column; empty/NA = none) CSV
+#                                    contrast matrix: rows = "(Intercept)" +
+#                                    design columns, one column per contrast.
+#                                    Each contrast gets Coef./P.value./
+#                                    adj.P.Val./SE./t.<contrast> columns
+#                                    appended to output_tsv.
 #
 # Steps: readDIANN -> proteotypic/compound/singleton filters -> dpc() once
 # -> dpcQuant() once (protein-level, complete matrix + SE) -> dpcImpute()
@@ -105,8 +115,28 @@ for (i in seq_len(nrow(manifest))) {
                 i, nrow(manifest), nrow(design), ncol(design),
                 paste(colnames(design), collapse = ", ")))
 
-    fit <- dpcDE(y.protein, design, plot = FALSE)
-    fit <- eBayes(fit)
+    opt_path <- function(col) {
+        if (!(col %in% colnames(manifest))) return(NA_character_)
+        v <- manifest[[col]][i]
+        if (is.na(v) || !nzchar(v)) NA_character_ else v
+    }
+    block_csv     <- opt_path("block_csv")
+    contrasts_csv <- opt_path("contrasts_csv")
+
+    if (is.na(block_csv)) {
+        fit0 <- dpcDE(y.protein, design, plot = FALSE)
+    } else {
+        block_df <- read.csv(block_csv, row.names = 1, check.names = FALSE,
+                             stringsAsFactors = FALSE)
+        block <- block_df[match(run_names, rownames(block_df)), 1]
+        if (anyNA(block))
+            stop(sprintf("block_csv '%s' is missing rows for some runs in the report", block_csv))
+        fit0 <- dpcDE(y.protein, design, plot = FALSE, block = block)
+        cat(sprintf("  blocked on %d groups; consensus correlation = %.3f\n",
+                    length(unique(block)),
+                    if (is.null(fit0$correlation)) NA else fit0$correlation))
+    }
+    fit <- eBayes(fit0)
 
     out_subdir <- dirname(output_tsv)
     if (nchar(out_subdir) > 0 && out_subdir != ".")
@@ -132,6 +162,25 @@ for (i in seq_len(nrow(manifest))) {
         se <- sqrt(fit$s2.post) * fit$stdev.unscaled[, coef_idx]
         names(se) <- rownames(fit)
         res[[paste0("SE.", cond)]] <- (se * LN2)[rownames(res)]
+    }
+    if (!is.na(contrasts_csv)) {
+        cm <- as.matrix(read.csv(contrasts_csv, row.names = 1, check.names = FALSE))
+        cm <- cm[match(colnames(design), rownames(cm)), , drop = FALSE]
+        if (anyNA(cm))
+            stop(sprintf("contrasts_csv '%s' rows must match the design columns", contrasts_csv))
+        rownames(cm) <- colnames(design)
+        cfit <- eBayes(contrasts.fit(fit0, cm))
+        cse  <- sqrt(cfit$s2.post) * cfit$stdev.unscaled
+        for (j in seq_len(ncol(cm))) {
+            cn <- colnames(cm)[j]
+            tt <- topTable(cfit, coef = j, number = Inf, sort.by = "none")
+            res[[paste0("Coef.", cn)]]      <- (cfit$coefficients[, j] * LN2)[rownames(res)]
+            res[[paste0("t.", cn)]]         <- cfit$t[rownames(res), j]
+            res[[paste0("P.value.", cn)]]   <- cfit$p.value[rownames(res), j]
+            res[[paste0("adj.P.Val.", cn)]] <- tt[rownames(res), "adj.P.Val"]
+            res[[paste0("SE.", cn)]]        <- (cse[, j] * LN2)[rownames(res)]
+        }
+        cat(sprintf("  %d contrast(s) appended\n", ncol(cm)))
     }
     write.table(res, file = output_tsv, sep = "\t", quote = FALSE)
     cat(sprintf("  written to: %s\n", output_tsv))

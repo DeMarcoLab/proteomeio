@@ -575,3 +575,150 @@ def leiden_sweep(data, n_comps=50, n_neighbors=10, k_range=range(1, 6),
     plt.show()
 
     return labels_for_k, sil_scores
+
+
+def plot_turnover_curves(frac, frac_se, time, condition, fits, proteins,
+                         ncols=4, figsize_per=(3.2, 2.6)):
+    """Fraction-new vs pulse time with fitted ``1 - exp(-k t)`` curves.
+
+    Parameters
+    ----------
+    frac, frac_se : DataFrame
+        MS run x Protein, from :func:`proteomeio.processing.fraction_new`.
+    time, condition : Series
+        Per-MS-run pulse time and condition.
+    fits : DataFrame
+        Output of :func:`proteomeio.processing.fit_turnover`.
+    proteins : list
+        Protein groups to draw, one panel each.
+    """
+    proteins = [p for p in proteins if p in frac.columns]
+    n = max(len(proteins), 1)
+    ncols = min(ncols, n)
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, squeeze=False,
+                             figsize=(figsize_per[0] * ncols, figsize_per[1] * nrows))
+    time = time.reindex(frac.index).astype(float)
+    condition = condition.reindex(frac.index)
+    conds = sorted(condition.dropna().unique())
+    colors = dict(zip(conds, sns.color_palette('tab10', len(conds))))
+    tgrid = np.linspace(0, np.nanmax(time.values), 100)
+    fit_idx = fits.set_index(['Protein.Group', 'condition'])
+    for ax, prot in zip(axes.ravel(), proteins):
+        for cond in conds:
+            runs = condition.index[condition == cond]
+            ax.errorbar(time.loc[runs], frac.loc[runs, prot], yerr=frac_se.loc[runs, prot],
+                        fmt='o', ms=3, color=colors[cond], alpha=0.8, label=cond)
+            if (prot, cond) in fit_idx.index:
+                k = fit_idx.loc[(prot, cond), 'k']
+                if np.isfinite(k):
+                    ax.plot(tgrid, 1 - np.exp(-k * tgrid), color=colors[cond], lw=1)
+        ax.set_title(str(prot)[:30], fontsize=8)
+        ax.set_ylim(-0.05, 1.05)
+        ax.set_xlabel('time')
+        ax.set_ylabel('fraction new')
+    for ax in axes.ravel()[len(proteins):]:
+        ax.axis('off')
+    axes[0, 0].legend(fontsize=7)
+    fig.tight_layout()
+    return fig
+
+
+def plot_turnover_k_scatter(comparison, focal, ref, pval_thresh=0.05,
+                            figsize=(5, 5), title=None):
+    """Scatter of per-protein turnover rate k, *focal* vs *ref* condition.
+
+    *comparison* is one value of
+    :func:`proteomeio.processing.compare_turnover`'s output; proteins with
+    ``adj.P.Val < pval_thresh`` are highlighted.
+    """
+    d = comparison.dropna(subset=[f'k_{focal}', f'k_{ref}'])
+    d = d[(d[f'k_{focal}'] > 0) & (d[f'k_{ref}'] > 0)]
+    sig = d['adj.P.Val'] < pval_thresh
+    fig, ax = plt.subplots(figsize=figsize)
+    ax.scatter(d.loc[~sig, f'k_{ref}'], d.loc[~sig, f'k_{focal}'], s=4,
+               color='grey', alpha=0.5, rasterized=True)
+    ax.scatter(d.loc[sig, f'k_{ref}'], d.loc[sig, f'k_{focal}'], s=6,
+               color='crimson', alpha=0.8, label=f'adj.P < {pval_thresh} ({sig.sum()})')
+    if len(d):
+        ax.set_xscale('log')
+        ax.set_yscale('log')
+        lo = min(d[f'k_{ref}'].min(), d[f'k_{focal}'].min())
+        hi = max(d[f'k_{ref}'].max(), d[f'k_{focal}'].max())
+        ax.plot([lo, hi], [lo, hi], color='black', lw=0.8, ls='--')
+    ax.set_xlabel(f'k ({ref})')
+    ax.set_ylabel(f'k ({focal})')
+    ax.set_title(title or f'Turnover rate: {focal} vs {ref}')
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def plot_synthesis_degradation(rates, figsize=(11, 4.4)):
+    """Steady-state degradation and synthesis rates per protein, by condition.
+
+    Left: degradation half-life (``ln 2 / k_deg``) histograms. Right:
+    synthesis rate ``k_syn`` against degradation rate ``k_deg`` (log-log;
+    proteins with ``k_deg <= 0`` are left out). *rates* is
+    :func:`proteomeio.processing.turnover_rates`'s output.
+    """
+    conds = sorted(rates['condition'].dropna().unique())
+    colors = dict(zip(conds, sns.color_palette('tab10', len(conds))))
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
+    for cond in conds:
+        d = rates[(rates['condition'] == cond) & (rates['k_deg'] > 0)
+                  & np.isfinite(rates['k_syn'])]
+        hl = d['deg_half_life']
+        if len(hl):
+            axes[0].hist(np.log10(hl), bins=60, histtype='step', lw=1.4, color=colors[cond],
+                         label=f'{cond} (n={len(hl)}, median {hl.median():.1f})')
+            axes[1].scatter(d['k_deg'], d['k_syn'], s=4, alpha=0.4, color=colors[cond],
+                            label=cond, rasterized=True)
+    axes[0].set_xlabel('log10 degradation half-life')
+    axes[0].set_ylabel('proteins')
+    axes[0].set_title('Degradation half-life (k - growth)')
+    if len(axes[1].collections):
+        axes[1].set_xscale('log')
+        axes[1].set_yscale('log')
+    axes[1].set_xlabel('k_deg')
+    axes[1].set_ylabel('k_syn (abundance units / time)')
+    axes[1].set_title('Synthesis vs degradation')
+    for ax in axes:
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(fontsize=8, frameon=False)
+    fig.tight_layout()
+    return fig
+
+
+def plot_growth_rate_fit(fits, estimate, bins=80, figsize=(6.5, 4.2)):
+    """Turnover-rate histogram with :func:`estimate_growth_rate`'s fitted density.
+
+    One panel per row of *estimate* (condition, or ``'all'`` pooled); the
+    fitted growth rate and its CI are marked.
+    """
+    from .processing import growth_mixture_pdf
+    n = len(estimate)
+    fig, axes = plt.subplots(1, n, figsize=(figsize[0] * n, figsize[1]), squeeze=False)
+    d_all = fits.dropna(subset=['k', 'k_se'])
+    for ax, (_, est) in zip(axes.ravel(), estimate.iterrows()):
+        d = d_all if est['condition'] == 'all' else d_all[d_all['condition'] == est['condition']]
+        k, k_se = d['k'].to_numpy(float), d['k_se'].to_numpy(float)
+        hi = np.quantile(k, 0.995)
+        ax.hist(k[k <= hi], bins=bins, density=True, color='#BBBBBB', label=f'k (n={len(k)})')
+        x = np.linspace(max(0, k.min()), hi, 400)
+        dens = np.mean([growth_mixture_pdf(x, s_i, est, (k.min(), k.max()))
+                        for s_i in k_se], axis=0)
+        ax.plot(x, dens, color='black', lw=1.4, label='fitted mixture')
+        mu = est['growth_rate']
+        ax.axvline(mu, color='crimson', lw=1.2,
+                   label=f'growth rate {mu:.4f} (Td {est["doubling_time"]:.1f})')
+        if np.isfinite(est.get('growth_rate_lo', np.nan)):
+            ax.axvspan(est['growth_rate_lo'], est['growth_rate_hi'], color='crimson', alpha=0.15)
+        ax.set_xlabel('turnover rate k')
+        ax.set_ylabel('density')
+        ax.set_title(f'Growth rate from k distribution: {est["condition"]} '
+                     f'(stable fraction {est["pi_stable"]:.2f})', fontsize=10)
+        ax.legend(fontsize=8, frameon=False)
+    fig.tight_layout()
+    return fig
+

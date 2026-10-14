@@ -172,7 +172,9 @@ def assign_metadata(df, run_meta,
     -------
     DataFrame
         Copy of *df* with ``Batch``, ``Condition``, and
-        ``Batch_Condition`` columns added.
+        ``Batch_Condition`` columns added, plus a numeric ``Time`` column when
+        the metadata carries one (dict key ``'time'``, or a ``time``/``Time``
+        DataFrame column — e.g. pulse duration for a SILAC turnover series).
     """
     df = df.copy()
     df['Batch'] = pd.array([pd.NA] * len(df), dtype=object)
@@ -181,15 +183,25 @@ def assign_metadata(df, run_meta,
     run_values = df[run_col].astype(str)
 
     if isinstance(run_meta, dict):
+        has_time = any('time' in meta for meta in run_meta.values())
+        if has_time:
+            df['Time'] = np.nan
         for key, meta in run_meta.items():
             mask = run_values.eq(str(key))
             df.loc[mask, 'Batch'] = meta.get('batch', np.nan)
             df.loc[mask, 'Condition'] = meta.get('condition', np.nan)
+            if has_time:
+                df.loc[mask, 'Time'] = float(meta.get('time', np.nan))
     elif isinstance(run_meta, pd.DataFrame):
+        time_col = next((c for c in ('time', 'Time') if c in run_meta.columns), None)
+        if time_col is not None:
+            df['Time'] = np.nan
         for _, row in run_meta.iterrows():
             mask = run_values.eq(str(row[run_col]))
             df.loc[mask, 'Batch'] = row[batch_col]
             df.loc[mask, 'Condition'] = row[cond_col]
+            if time_col is not None:
+                df.loc[mask, 'Time'] = float(row[time_col])
     else:
         raise TypeError("run_meta must be a dict or DataFrame")
 
@@ -334,6 +346,11 @@ def build_pcadf(clean, min_runs=0, quan_col='PG.MaxLFQ'):
     sub['RunID'] = sub['Run'] + '-' + sub['Batch_Condition']
     cols = ['Run', 'Run.Index', 'Protein.Group', quan_col,
             'Batch', 'Condition', 'Batch_Condition', 'RunID']
+    # Per-channel (multiplexed) tables: Run is a channel-sample
+    # "{MS.Run}#{Channel}"; carry both through (1:1 with Run). Label-free
+    # reports also have an (empty) Channel column, so key on MS.Run.
+    if 'MS.Run' in sub.columns:
+        cols += ['MS.Run', 'Channel']
     cols = [c for c in cols if c in sub.columns]
     if 'log.Q.Value' in sub.columns:
         cols.append('log.Q.Value')
@@ -353,21 +370,37 @@ def build_pcadf(clean, min_runs=0, quan_col='PG.MaxLFQ'):
 
 
 # Run-level QC (filter runs with < min_proteins)
-def filter_runs(fullprotdf, clean, min_proteins=2000, quan_col='PG.MaxLFQ'):
+def filter_runs(fullprotdf, clean, min_proteins=2000, quan_col='PG.MaxLFQ',
+                group_col=None):
     """Drop runs with fewer than *min_proteins* quantified protein groups.
+
+    Parameters
+    ----------
+    group_col : str or None
+        Column grouping several rows of *fullprotdf*'s ``Run`` into one unit
+        that passes or fails together (``'MS.Run'`` for multiplexed data, where
+        each ``Run`` is one channel of an MS run). A group passes when its
+        best member reaches *min_proteins*, so a channel that is sparse by
+        design (e.g. the heavy channel early in a SILAC pulse) does not drop
+        its run. ``None`` (default) filters each ``Run`` on its own.
 
     Returns
     -------
     fullprotdf, clean : filtered copies
     counts : DataFrame with per-run protein counts
     """
+    keys = ['Run', 'Batch_Condition', 'Batch'] + ([group_col] if group_col else [])
     counts = (
         fullprotdf[fullprotdf[quan_col] > 0]
-        .groupby(['Run', 'Batch_Condition', 'Batch'])
+        .groupby(keys)
         .size()
         .reset_index(name='n_proteins')
     )
-    to_keep = counts[counts['n_proteins'] >= min_proteins][['Run', 'Batch_Condition']]
+    if group_col:
+        passing = counts.groupby(group_col)['n_proteins'].transform('max') >= min_proteins
+    else:
+        passing = counts['n_proteins'] >= min_proteins
+    to_keep = counts[passing][['Run', 'Batch_Condition']]
     fullprotdf = fullprotdf.merge(to_keep, on=['Run', 'Batch_Condition'], how='inner')
     clean = clean.merge(to_keep, on=['Run', 'Batch_Condition'], how='inner')
     return fullprotdf, clean, counts
@@ -1231,6 +1264,16 @@ def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscrip
             Subset of ``design.columns`` that are the focal condition
             coefficients for this group; these get ``adj.P.Val.<name>`` and
             ``SE.<name>`` columns appended.
+        ``block`` : Series, optional
+            Run -> block id (e.g. the MS run of each channel-sample in a
+            multiplexed experiment). Passed to ``dpcDE(..., block=)`` so the
+            within-block correlation is estimated and accounted for.
+        ``contrasts`` : DataFrame, optional
+            Contrast matrix, index = ``'(Intercept)'`` + ``design.columns``,
+            one column per contrast. Each contrast gets
+            ``Coef.``/``P.value.``/``adj.P.Val.``/``SE.``/``t.<contrast>``
+            columns appended to the group's DE table; the per-coefficient
+            columns of the underlying fit are kept.
     rscript : str
         Path to the ``Rscript`` executable.
 
@@ -1265,12 +1308,22 @@ def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscrip
         design_csv = os.path.join(output_dir, f'design_{name}.csv')
         design.to_csv(design_csv)
         output_tsv = os.path.join(dea_dir, f'dea_{name}.tsv')
-        manifest_rows.append({
+        row = {
             'design_csv': design_csv,
             'output_tsv': output_tsv,
             'conditions': ';'.join(conditions),
-        })
-    manifest = pd.DataFrame(manifest_rows, columns=['design_csv', 'output_tsv', 'conditions'])
+        }
+        if group.get('block') is not None:
+            row['block_csv'] = os.path.join(output_dir, f'block_{name}.csv')
+            group['block'].rename('block').to_csv(row['block_csv'])
+        if group.get('contrasts') is not None:
+            row['contrasts_csv'] = os.path.join(output_dir, f'contrasts_{name}.csv')
+            group['contrasts'].to_csv(row['contrasts_csv'])
+        manifest_rows.append(row)
+    manifest_cols = ['design_csv', 'output_tsv', 'conditions']
+    manifest_cols += [c for c in ('block_csv', 'contrasts_csv')
+                      if any(c in r for r in manifest_rows)]
+    manifest = pd.DataFrame(manifest_rows, columns=manifest_cols)
     manifest_csv = os.path.join(output_dir, 'manifest.csv')
     manifest.to_csv(manifest_csv, index=False)
 
@@ -1406,6 +1459,768 @@ def run_limpa_mds(quant, se, output_csv, top=500, rscript='Rscript'):
         'var.explained.1': 'var_explained_1',
         'var.explained.2': 'var_explained_2',
     })
+
+
+# ---------------------------------------------------------------------------
+## Multiplexed (SILAC / plexDIA) reports
+# ---------------------------------------------------------------------------
+# DIA-NN run with --channels writes one row per (Run, Channel) for every
+# precursor, with the channel name in ``Channel`` and a channel-level
+# ``Channel.Q.Value``. Label-free reports carry an empty ``Channel`` column.
+
+_CHANNEL_ORDER = ['L', 'M', 'H']
+CHANNEL_SEP = '#'
+
+
+def detect_channels(df):
+    """Return the channel names in a DIA-NN report, ``[]`` when label-free.
+
+    Standard SILAC names are ordered L, M, H; anything else follows in
+    alphabetical order. The report is multiplexed when this returns two or
+    more channels.
+    """
+    if 'Channel' not in df.columns:
+        return []
+    found = [c for c in pd.Series(df['Channel'].dropna().astype(str).unique())
+             if c.strip()]
+    known = [c for c in _CHANNEL_ORDER if c in found]
+    return known + sorted(c for c in found if c not in known)
+
+
+def _log_pivot(df, row_col, value_col):
+    """Pivot log(value) to a row_col x Run matrix, NaN for missing / <= 0."""
+    sub = df.loc[df[value_col] > 0, [row_col, 'Run', value_col]]
+    sub = sub.drop_duplicates([row_col, 'Run'])
+    return np.log(sub.pivot(index=row_col, columns='Run', values=value_col))
+
+
+def _median_centre_shift(logmat):
+    """Per-run shift = median over rows of (value - row mean), skipping NaNs."""
+    centred = logmat.sub(logmat.mean(axis=1), axis=0)
+    return centred.median(axis=0, skipna=True)
+
+
+def normalize_to_channel(df, channel, channel_qval=0.01,
+                         base_col='Precursor.Quantity'):
+    """Normalise every channel of each run using one reference channel only.
+
+    For a spike-in (or otherwise constant) reference channel. The per-run
+    shift is the median, over the reference channel's precursors passing
+    *channel_qval*, of ``log ref[p, run] - mean_runs log ref[p, :]``. One
+    shift per run is then applied to **all** channels of that run, so the
+    ratios between channels within a run are untouched.
+
+    The precursor quantity is rebuilt from the un-normalised *base_col*
+    (``Precursor.Quantity``) and written to ``Precursor.Normalised``, which
+    the rest of the pipeline reads, so this reference-channel normalisation
+    replaces DIA-NN's own. ``PG.MaxLFQ`` (used for QC only) gets its own
+    shift computed the same way from the reference channel's protein groups.
+
+    Returns
+    -------
+    df : DataFrame
+        Copy with ``Precursor.Normalised`` and ``PG.MaxLFQ`` replaced.
+    shifts : DataFrame
+        Per-run natural-log shifts (columns ``precursor``, ``protein``) that
+        were subtracted.
+    """
+    ref = df[df['Channel'].astype(str) == channel]
+    if 'Channel.Q.Value' in ref.columns:
+        ref = ref[ref['Channel.Q.Value'] <= channel_qval]
+    if ref.empty:
+        raise ValueError(f'normalize_channel {channel!r}: no rows pass Channel.Q.Value '
+                         f'<= {channel_qval} (channels present: {detect_channels(df)})')
+
+    prec_shift = _median_centre_shift(_log_pivot(ref, 'Precursor.Id', base_col))
+    out = df.copy()
+    run_shift = out['Run'].map(prec_shift)
+    missing = out.loc[run_shift.isna(), 'Run'].unique().tolist()
+    if missing:
+        print(f'  normalize_to_channel: no {channel!r} precursors in {len(missing)} run(s) '
+              f'({missing[:3]}); those runs are left unshifted.')
+    out['Precursor.Normalised'] = out[base_col] * np.exp(-run_shift.fillna(0.0))
+
+    pg_shift = pd.Series(0.0, index=prec_shift.index)
+    if 'PG.MaxLFQ' in out.columns:
+        pg_shift = _median_centre_shift(_log_pivot(ref, 'Protein.Group', 'PG.MaxLFQ'))
+        out['PG.MaxLFQ'] = out['PG.MaxLFQ'] * np.exp(-out['Run'].map(pg_shift).fillna(0.0))
+
+    shifts = pd.DataFrame({'precursor': prec_shift, 'protein': pg_shift})
+    shifts.index.name = 'Run'
+    print(f'  Normalised on channel {channel!r}: per-run precursor shift range '
+          f'{prec_shift.min():+.3f} .. {prec_shift.max():+.3f} (natural log)')
+    return out, shifts
+
+
+def split_channels(df, channels=None, channel_qval=0.01):
+    """Turn a multiplexed report into a per-channel-sample report.
+
+    Keeps the requested *channels* (default: all), drops rows failing
+    ``Channel.Q.Value <= channel_qval``, and rewrites ``Run`` to
+    ``"{Run}#{Channel}"`` so every downstream step (QC matrix, limpa's
+    ``readDIANN``, design matrices) treats each channel of each MS run as its
+    own sample. The original run name is kept in ``MS.Run``.
+    """
+    channels = channels or detect_channels(df)
+    out = df[df['Channel'].astype(str).isin(channels)].copy()
+    if 'Channel.Q.Value' in out.columns and channel_qval is not None:
+        n0 = len(out)
+        out = out[out['Channel.Q.Value'] <= channel_qval]
+        print(f'  Channel.Q.Value <= {channel_qval}: kept {len(out)}/{n0} channel rows')
+    out['Channel'] = out['Channel'].astype(str)
+    out['MS.Run'] = out['Run']
+    out['Run'] = out['Run'].astype(str) + CHANNEL_SEP + out['Channel']
+    return out
+
+
+_SUM_QUAN_COLS = ['Precursor.Normalised', 'Precursor.Quantity']
+_MIN_Q_COLS = ['Q.Value', 'Lib.Q.Value', 'Lib.PG.Q.Value', 'PG.Q.Value',
+               'Global.Q.Value', 'Global.PG.Q.Value', 'Channel.Q.Value']
+
+
+def sum_channels_report(df, channels, precursor_key='Precursor.Id'):
+    """Collapse a multiplexed report to a label-free-shaped total-protein report.
+
+    For each (Run, precursor) the unlogged ``Precursor.Normalised`` and
+    ``Precursor.Quantity`` are summed over *channels*, counting a channel
+    that is absent or zero as 0. No ``Channel.Q.Value`` filter is applied
+    (that only applies to the per-channel analysis); the usual precursor-level
+    Q-value filters still apply downstream via :func:`cleanreport`.
+    ``PG.MaxLFQ`` is summed per (Run, Protein.Group) over the channels, so it
+    stays a valid QC-stage protein quantity.
+
+    Parameters
+    ----------
+    df : DataFrame
+        Multiplexed DIA-NN report (after optional
+        :func:`normalize_to_channel`).
+    channels : list[str]
+        Channels to add together (e.g. ``['M', 'H']`` for pulsed SILAC).
+    precursor_key : str
+        Column identifying the same precursor across channels. DIA-NN's
+        ``Precursor.Id`` is expected to be channel-agnostic (the channel
+        lives in ``Channel``); a ValueError is raised when no precursor is
+        seen in more than one channel of a run, which means it is not.
+
+    Returns
+    -------
+    DataFrame
+        One row per (Run, precursor), ``Channel`` set to ``''``; other
+        columns are taken from the row of the first summed channel present.
+    """
+    sub = df[df['Channel'].astype(str).isin(channels)].copy()
+    missing = sorted(set(channels) - set(sub['Channel'].astype(str).unique()))
+    if missing:
+        raise ValueError(f'sum_channels {missing} not found in the report '
+                         f'(channels present: {detect_channels(df)})')
+    key = ['Run', precursor_key]
+    if len(channels) > 1:
+        n_ch = sub.groupby(key)['Channel'].nunique()
+        if (n_ch > 1).sum() == 0:
+            raise ValueError(
+                f'No {precursor_key!r} occurs in more than one channel of a run, so it '
+                'looks channel-specific and channels cannot be matched for summing. '
+                'Pass precursor_key= a channel-agnostic column.')
+
+    # Deterministic representative row: the first summed channel (in the
+    # order given) present for that precursor. Precursor.Mz etc. then come
+    # from one consistent channel, which contaminant matching relies on.
+    order = {c: i for i, c in enumerate(channels)}
+    sub['_ch_order'] = sub['Channel'].astype(str).map(order)
+    sub = sub.sort_values(key + ['_ch_order'], kind='stable')
+
+    quan = [c for c in _SUM_QUAN_COLS if c in sub.columns]
+    sums = (sub[quan].fillna(0).clip(lower=0)
+            .groupby([sub[k] for k in key], sort=False).sum()) if quan else None
+    qmin = sub.groupby(key, sort=False)[[c for c in _MIN_Q_COLS if c in sub.columns]].min()
+
+    out = sub.drop_duplicates(key).set_index(key)
+    if sums is not None:
+        out[quan] = sums.reindex(out.index)
+    out[qmin.columns] = qmin.reindex(out.index)
+
+    if 'PG.MaxLFQ' in sub.columns:
+        pg = (sub.drop_duplicates(['Run', 'Protein.Group', 'Channel'])
+                 .assign(_pg=lambda d: d['PG.MaxLFQ'].fillna(0).clip(lower=0))
+                 .groupby(['Run', 'Protein.Group'])['_pg'].sum())
+        out = out.reset_index()
+        out['PG.MaxLFQ'] = pd.MultiIndex.from_frame(out[['Run', 'Protein.Group']]).map(pg)
+    else:
+        out = out.reset_index()
+
+    out['Channel'] = ''
+    out = out.drop(columns='_ch_order')
+    print(f'  Summed channels {"+".join(channels)}: {len(sub)} channel rows -> '
+          f'{len(out)} precursor rows')
+    return out
+
+
+def _logsumexp_with_se(logs, ses):
+    """log(sum(exp(x_i))) and its delta-method SE for aligned DataFrames."""
+    import warnings as _warnings
+    stacked = np.stack([l.values for l in logs])
+    with _warnings.catch_warnings():
+        _warnings.simplefilter('ignore', RuntimeWarning)    # all-NaN cells
+        mx = np.nanmax(stacked, axis=0)
+    w = np.exp(stacked - mx)
+    total = w.sum(axis=0)
+    val = mx + np.log(total)
+    w = w / total
+    var = np.nansum(np.stack([(wi * s.values) ** 2 for wi, s in zip(w, ses)]), axis=0)
+    return val, np.sqrt(var)
+
+
+def _mask_unobserved(quant, se, observed, use_imputed, who):
+    """NaN out cells of *quant*/*se* not measured (see :func:`fraction_new`)."""
+    if use_imputed:
+        return quant, se
+    if observed is None:
+        raise ValueError(f'{who}: pass observed= (True where a protein was measured '
+                         'in a channel-sample) so imputed values are excluded, or '
+                         'use_imputed=True to use them.')
+    obs = (observed.reindex(index=quant.index, columns=quant.columns)
+                   .fillna(False).astype(bool))
+    return quant.where(obs), se.where(obs)
+
+
+def _combine_channels(quant, se, samples, chs, who):
+    """MS run x Protein log quantity (and SE) of channels *chs* added together.
+
+    A cell is NaN when any of *chs* is NaN for that run and protein.
+    """
+    samples = samples.reindex(quant.index)
+    logs, ses = [], []
+    for ch in chs:
+        idx = samples.index[samples['Channel'] == ch]
+        if len(idx) == 0:
+            raise ValueError(f'{who}: channel {ch!r} not in the quantified samples')
+        runs = samples.loc[idx, 'MS.Run']
+        logs.append(quant.loc[idx].set_axis(runs, axis=0))
+        ses.append(se.loc[idx].set_axis(runs, axis=0))
+    common = logs[0].index
+    for l in logs[1:]:
+        common = common.intersection(l.index)
+    logs = [l.loc[common] for l in logs]
+    ses = [s.loc[common] for s in ses]
+    if len(logs) == 1:
+        return logs[0], ses[0]
+    v, s = _logsumexp_with_se(logs, ses)
+    return (pd.DataFrame(v, index=common, columns=quant.columns),
+            pd.DataFrame(s, index=common, columns=quant.columns))
+
+
+def fraction_new(quant, se, samples, new, old, observed=None, use_imputed=False):
+    """Fraction of newly synthesised protein, new / (new + old), per MS run.
+
+    By default only measured values are used: a (run, protein) fraction is
+    computed only when the protein was observed in every *new* and *old*
+    channel of that run, and is NaN otherwise. limpa's quantification is
+    complete (no NaNs), so without this mask a protein missing from one or
+    both channels gets a fraction from imputed values — where both are
+    imputed these sit near 0.5 and bias turnover toward that value.
+
+    Parameters
+    ----------
+    quant, se : DataFrame
+        Channel-sample x Protein matrices (natural log) and their SEs, e.g.
+        the per-channel limpa quantification.
+    samples : DataFrame
+        Indexed like ``quant``, with ``MS.Run`` and ``Channel`` columns.
+    new, old : str or list[str]
+        Channel(s) holding new / pre-existing protein (pulsed SILAC: new =
+        ``'H'``, old = ``'M'``). Several channels on one side are added on
+        the natural scale (all of them must be observed).
+    observed : DataFrame of bool or None
+        Indexed like ``quant`` (channel-sample x Protein), ``True`` where the
+        protein was actually measured — e.g. ``~results['missing_mask']`` from
+        the per-channel pipeline results. Missing cells count as unobserved.
+        Required unless ``use_imputed=True``.
+    use_imputed : bool
+        ``True``: use the quantification as-is, imputed values included, and
+        ignore *observed*.
+
+    Returns
+    -------
+    frac, frac_se : DataFrame
+        MS run x Protein (NaN where not computed). With
+        ``r = log(new) - log(old)`` (SE
+        ``sqrt(se_new**2 + se_old**2)``, treating channel quantifications as
+        independent), ``frac = 1 / (1 + exp(-r))`` and
+        ``frac_se = frac * (1 - frac) * se_r``. Any per-run shift common to
+        both channels (batch, loading, normalisation) cancels in ``r``.
+    """
+    new = [new] if isinstance(new, str) else list(new)
+    old = [old] if isinstance(old, str) else list(old)
+    quant, se = _mask_unobserved(quant, se, observed, use_imputed, 'fraction_new')
+    ln, sn = _combine_channels(quant, se, samples, new, 'fraction_new')
+    lo, so = _combine_channels(quant, se, samples, old, 'fraction_new')
+    runs = ln.index.intersection(lo.index)
+    r = ln.loc[runs] - lo.loc[runs]
+    r_se = np.sqrt(sn.loc[runs] ** 2 + so.loc[runs] ** 2)
+    frac = 1.0 / (1.0 + np.exp(-r))
+    frac_se = frac * (1.0 - frac) * r_se
+    frac.index.name = frac_se.index.name = 'MS.Run'
+    return frac, frac_se
+
+
+def _fit_one_turnover(t, f, s, absolute_sigma):
+    if len(np.unique(t)) == 1:
+        return _fit_single_time(float(t[0]), f, s, absolute_sigma)
+    from scipy.optimize import curve_fit
+    pos = (t > 0) & (f > 0) & (f < 1)
+    k0 = np.median(-np.log1p(-f[pos]) / t[pos]) if pos.any() else 1.0 / np.median(t[t > 0])
+    model = lambda tt, k: 1.0 - np.exp(-k * tt)
+    popt, pcov = curve_fit(model, t, f, p0=[max(k0, 1e-6)], sigma=s,
+                           absolute_sigma=absolute_sigma, bounds=(0, np.inf))
+    k = float(popt[0])
+    k_se = float(np.sqrt(pcov[0, 0])) if np.isfinite(pcov[0, 0]) else np.nan
+    resid = (f - model(t, k)) / s
+    return k, k_se, float(np.sum(resid ** 2))
+
+
+def _fit_single_time(t, f, s, absolute_sigma):
+    """Closed-form :func:`_fit_one_turnover` when every point has pulse time *t*.
+
+    The weighted least-squares fitted value is the inverse-variance weighted
+    mean ``f_bar``, so ``k = -ln(1 - f_bar) / t`` and, by the delta method,
+    ``k_se = se(f_bar) / ((1 - f_bar) t)``. ``se(f_bar)`` is ``1/sqrt(sum w)``,
+    scaled by the residual scatter (``rss / (n - 1)``) unless
+    *absolute_sigma* — the same convention as ``curve_fit``.
+    """
+    if t <= 0:
+        raise ValueError('single pulse time must be > 0')
+    w = 1.0 / s ** 2
+    sw = w.sum()
+    fbar = float((w * f).sum() / sw)
+    rss = float((w * (f - fbar) ** 2).sum())
+    if fbar >= 1:
+        raise ValueError('weighted mean fraction new >= 1; k unbounded')
+    if fbar <= 0:                                   # k bounded at 0
+        return 0.0, np.nan, float((w * f ** 2).sum())
+    var = 1.0 / sw
+    if not absolute_sigma:
+        if len(f) < 2:
+            return -np.log1p(-fbar) / t, np.nan, rss
+        var *= rss / (len(f) - 1)
+    return -np.log1p(-fbar) / t, float(np.sqrt(var) / ((1.0 - fbar) * t)), rss
+
+
+def fit_turnover(frac, frac_se, time, condition, min_points=3, min_times=1,
+                 absolute_sigma=False, min_se=1e-3):
+    """Fit steady-state first-order turnover per protein and condition.
+
+    Model: ``fraction_new(t) = 1 - exp(-k t)`` (label incorporation at a
+    constant protein level), fitted by weighted non-linear least squares
+    (weights ``1 / frac_se**2``) with ``k >= 0``. ``k`` is the apparent
+    turnover rate in inverse units of *time*; it includes dilution by
+    growth, so for dividing cells ``k_deg = k - k_growth``.
+
+    The curve passes through the origin, so one pulse time is enough: with a
+    single time the fit has the closed form ``k = -ln(1 - f_bar) / t``
+    (``f_bar`` the inverse-variance weighted mean fraction new); the
+    replicates at that time then only inform ``k``'s SE, and the shape of
+    the curve is assumed rather than tested.
+
+    Parameters
+    ----------
+    frac, frac_se : DataFrame
+        MS run x Protein, from :func:`fraction_new`.
+    time, condition : Series
+        Per-MS-run pulse time and biological condition.
+    min_points : int
+        Minimum finite points (runs) per protein/condition for a fit.
+    min_times : int
+        Minimum distinct pulse times among those points, at least one of
+        them > 0. Default 1 (single-time-point designs); 2 requires a
+        time course.
+    absolute_sigma : bool
+        ``False`` (default): k's SE is scaled by the residual scatter about
+        the curve. ``True``: SE from ``frac_se`` alone.
+    min_se : float
+        Floor on ``frac_se`` so near-0/1 fractions don't get infinite weight.
+
+    Returns
+    -------
+    DataFrame
+        Long format: ``Protein.Group``, ``condition``, ``k``, ``k_se``,
+        ``half_life`` (``ln2 / k``), ``half_life_se``, ``n_points``, ``rss``.
+    """
+    import warnings as _warnings
+    time = time.reindex(frac.index).astype(float)
+    condition = condition.reindex(frac.index)
+    rows = []
+    for cond in sorted(condition.dropna().unique()):
+        runs = condition.index[(condition == cond) & time.notna()]
+        t_all = time.loc[runs].values
+        F = frac.loc[runs].values
+        S = np.maximum(frac_se.loc[runs].values, min_se)
+        for j, prot in enumerate(frac.columns):
+            ok = np.isfinite(F[:, j]) & np.isfinite(S[:, j])
+            n = int(ok.sum())
+            rec = {'Protein.Group': prot, 'condition': cond, 'n_points': n,
+                   'k': np.nan, 'k_se': np.nan, 'rss': np.nan}
+            t_ok = t_all[ok]
+            if (n >= min_points and len(np.unique(t_ok)) >= min_times
+                    and (t_ok > 0).any()):
+                try:
+                    with _warnings.catch_warnings():
+                        _warnings.simplefilter('ignore')
+                        rec['k'], rec['k_se'], rec['rss'] = _fit_one_turnover(
+                            t_all[ok], F[ok, j], S[ok, j], absolute_sigma)
+                except (RuntimeError, ValueError):
+                    pass
+            rows.append(rec)
+    out = pd.DataFrame(rows)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        out['half_life'] = np.log(2) / out['k']
+        out['half_life_se'] = np.log(2) * out['k_se'] / out['k'] ** 2
+    return out[['Protein.Group', 'condition', 'k', 'k_se', 'half_life',
+                'half_life_se', 'n_points', 'rss']]
+
+
+def _weighted_mean_by_condition(vals, ses, condition, min_points, absolute_sigma,
+                                min_se=1e-3):
+    """Per condition x protein inverse-variance weighted mean of *vals* over runs.
+
+    SE is ``1/sqrt(sum w)``, scaled by the residual scatter (``rss/(n-1)``)
+    unless *absolute_sigma* — the convention used by :func:`fit_turnover`.
+    Returns ``(mean, se, n)`` DataFrames, condition x protein.
+    """
+    condition = condition.reindex(vals.index)
+    means, sems, ns = {}, {}, {}
+    for cond in sorted(condition.dropna().unique()):
+        runs = condition.index[condition == cond]
+        V = vals.loc[runs]
+        W = (1.0 / np.maximum(ses.loc[runs], min_se) ** 2).where(V.notna())
+        n = V.notna().sum()
+        sw = W.sum()
+        with np.errstate(divide='ignore', invalid='ignore'):
+            m = (W * V).sum() / sw
+            var = 1.0 / sw
+            if not absolute_sigma:
+                rss = (W * (V - m) ** 2).sum()
+                var = var * rss / (n - 1)
+        ok = n >= min_points
+        means[cond], sems[cond], ns[cond] = m.where(ok), np.sqrt(var).where(ok), n
+    return pd.DataFrame(means).T, pd.DataFrame(sems).T, pd.DataFrame(ns).T
+
+
+_GROWTH_PARAMS = ['growth_rate', 'pi_stable', 'mean_k_deg', 'tau', 'outlier_frac']
+
+
+def growth_mixture_pdf(k, k_se, params, k_range=None):
+    """Density of turnover rates under :func:`estimate_growth_rate`'s model.
+
+    ``k = mu + d + e``: *d* = 0 for a stable fraction ``pi_stable`` and
+    exponential with mean ``mean_k_deg`` otherwise; ``e ~ N(0, k_se**2 +
+    tau**2)``; plus a uniform outlier component of weight ``outlier_frac``
+    over *k_range* (default: the range of *k*). *params* is a dict/Series
+    with the :data:`_GROWTH_PARAMS` keys.
+    """
+    from scipy import stats
+    k = np.asarray(k, dtype=float)
+    sd = np.sqrt(np.asarray(k_se, dtype=float) ** 2 + params['tau'] ** 2)
+    mu, pi, m, w = (params['growth_rate'], params['pi_stable'], params['mean_k_deg'],
+                    params['outlier_frac'])
+    lo, hi = k_range if k_range is not None else (np.nanmin(k), np.nanmax(k))
+    stable = stats.norm.pdf(k, mu, sd)
+    degrading = stats.exponnorm.pdf(k, m / sd, loc=mu, scale=sd)
+    return (1 - w) * (pi * stable + (1 - pi) * degrading) + w / (hi - lo)
+
+
+def _fit_growth_mixture(k, k_se, max_outlier=0.1):
+    from scipy import optimize, special
+    k_range = (k.min(), k.max())
+    def unpack(x):
+        return {'growth_rate': x[0], 'pi_stable': special.expit(x[1]),
+                'mean_k_deg': np.exp(x[2]), 'tau': np.exp(x[3]),
+                'outlier_frac': special.expit(x[4]) * max_outlier}
+    def nll(x):
+        return -np.log(np.maximum(growth_mixture_pdf(k, k_se, unpack(x), k_range),
+                                  1e-300)).sum()
+    spread = np.subtract(*np.quantile(k, [0.75, 0.25]))
+    best = None
+    for q in (0.05, 0.15, 0.3):
+        x0 = [np.quantile(k, q), 0.0, np.log(max(spread, 1e-6)),
+              np.log(max(np.median(k_se), 1e-6)), -2.0]
+        r = optimize.minimize(nll, x0, method='L-BFGS-B',
+                              bounds=[(0, None), (-8, 8), (-15, 3), (-15, 3), (-8, 8)])
+        if best is None or r.fun < best.fun:
+            best = r
+    return unpack(best.x), float(best.fun)
+
+
+def estimate_growth_rate(fits, by_condition=False, n_boot=200, ci=0.95, seed=0,
+                         max_outlier=0.1):
+    """Estimate the growth (dilution) rate from the distribution of turnover rates.
+
+    At steady state every protein turns over at ``k = mu + k_deg`` with
+    ``k_deg >= 0``, so the growth rate ``mu`` is the lower edge of the
+    distribution of ``k``, where proteins that are not degraded pile up.
+    This fits that edge by maximum likelihood, deconvolving each protein's
+    measurement error: ``k_i = mu + d_i + e_i`` with ``d_i = 0`` for a stable
+    fraction ``pi_stable`` and exponential (mean ``mean_k_deg``) otherwise,
+    ``e_i ~ N(0, k_se_i**2 + tau**2)`` (``tau`` absorbs error beyond the
+    reported SEs), and a uniform outlier component (weight <= *max_outlier*).
+    The CI is a percentile bootstrap over proteins.
+
+    The estimate is the dilution rate *implied by the labelling data*: a
+    bias common to all ``k`` (e.g. a label-incorporation lag lowering every
+    fraction new) shifts ``mu`` with it, so ``k_deg = k - mu`` stays
+    self-consistent where a separately measured doubling time would not.
+    It assumes some proteins are effectively stable; if none are, ``mu`` is
+    overestimated.
+
+    Parameters
+    ----------
+    fits : DataFrame
+        Output of :func:`fit_turnover` (``k``, ``k_se``, ``condition``).
+    by_condition : bool
+        ``False`` (default): one estimate from all conditions pooled
+        (condition ``'all'``; the same cells under every condition).
+        ``True``: one per condition.
+    n_boot : int
+        Bootstrap resamples for the CI (0 to skip).
+    ci : float
+        Confidence level.
+    seed : int
+        Bootstrap RNG seed.
+
+    Returns
+    -------
+    DataFrame
+        One row per condition (or ``'all'``): ``growth_rate`` and its
+        ``growth_rate_lo``/``_hi`` CI, ``doubling_time`` (``ln2 / mu``) with
+        ``doubling_time_lo``/``_hi``, ``pi_stable``, ``mean_k_deg``, ``tau``,
+        ``outlier_frac``, ``n_proteins``, ``nll``.
+    """
+    d = fits.dropna(subset=['k', 'k_se'])
+    d = d[np.isfinite(d['k']) & np.isfinite(d['k_se'])]
+    groups = (d.groupby('condition') if by_condition else [('all', d)])
+    rng = np.random.default_rng(seed)
+    a = (1 - ci) / 2
+    rows = []
+    for cond, g in groups:
+        k, k_se = g['k'].to_numpy(float), g['k_se'].to_numpy(float)
+        params, nll = _fit_growth_mixture(k, k_se, max_outlier)
+        rec = {'condition': cond, **params, 'n_proteins': len(k), 'nll': nll}
+        lo = hi = np.nan
+        if n_boot:
+            boot = []
+            for _ in range(n_boot):
+                i = rng.integers(0, len(k), len(k))
+                boot.append(_fit_growth_mixture(k[i], k_se[i], max_outlier)[0]['growth_rate'])
+            lo, hi = np.quantile(boot, [a, 1 - a])
+        rec['growth_rate_lo'], rec['growth_rate_hi'] = lo, hi
+        rows.append(rec)
+    out = pd.DataFrame(rows)
+    with np.errstate(divide='ignore'):
+        out['doubling_time'] = np.log(2) / out['growth_rate']
+        out['doubling_time_lo'] = np.log(2) / out['growth_rate_hi']
+        out['doubling_time_hi'] = np.log(2) / out['growth_rate_lo']
+    return out[['condition', 'growth_rate', 'growth_rate_lo', 'growth_rate_hi',
+                'doubling_time', 'doubling_time_lo', 'doubling_time_hi',
+                'pi_stable', 'mean_k_deg', 'tau', 'outlier_frac', 'n_proteins', 'nll']]
+
+
+def turnover_rates(fits, quant, se, samples, condition, channels,
+                   growth_rate=None, doubling_time=None, observed=None,
+                   use_imputed=False, min_points=3, absolute_sigma=False):
+    """Steady-state degradation and synthesis rates from turnover fits.
+
+    At steady state (constant protein level P), labelling replaces the pool
+    at ``k = k_deg + mu``: first-order degradation plus dilution by growth
+    at rate ``mu = ln 2 / doubling_time``. Synthesis balances both, so
+
+    - ``k_deg = k - mu`` (``deg_half_life = ln 2 / k_deg``), and
+    - ``k_syn = k * P`` in units of *P* per unit time.
+
+    ``P`` is the protein's abundance in the summed *channels* (normally the
+    turnover's new + old channels, i.e. the whole pool), as the
+    inverse-variance weighted mean of ``log P`` over the condition's MS runs.
+    Abundance is in quantification units, so ``k_syn`` compares between
+    conditions only as far as the run normalisation makes abundance
+    comparable (e.g. a spike-in reference channel), and between proteins only
+    as far as intensity tracks copy number. ``k_deg`` below 0 (turnover
+    slower than dilution, usually within error) is kept, and its half-life
+    left NaN.
+
+    Parameters
+    ----------
+    fits : DataFrame
+        Output of :func:`fit_turnover`.
+    quant, se, samples, observed, use_imputed :
+        As for :func:`fraction_new`; by default abundance also uses only runs
+        where every channel in *channels* was measured.
+    condition : Series
+        Per-MS-run condition, as passed to :func:`fit_turnover`.
+    channels : list[str]
+        Channels whose sum is the protein pool, e.g. ``['M', 'H']``.
+    growth_rate, doubling_time : float, dict or None
+        Exponential growth rate (per unit time, same units as the pulse time)
+        or doubling time; a dict gives one value per condition. Exactly one
+        must be set (``0`` growth rate for non-dividing cells). Treated as
+        known exactly.
+    min_points : int
+        Minimum runs with a measured abundance per protein/condition.
+    absolute_sigma : bool
+        SE convention for the abundance mean, as in :func:`fit_turnover`.
+
+    Returns
+    -------
+    DataFrame
+        *fits* plus ``growth_rate``, ``k_deg``, ``k_deg_se``,
+        ``deg_half_life``, ``deg_half_life_se``, ``log_abundance``,
+        ``log_abundance_se``, ``n_abundance``, ``k_syn``, ``log_k_syn``,
+        ``log_k_syn_se`` (natural log; the ``k_syn`` SE on the log scale
+        combines ``k_se/k`` and the abundance SE as independent).
+    """
+    if (growth_rate is None) == (doubling_time is None):
+        raise ValueError('turnover_rates: give exactly one of growth_rate, doubling_time')
+    conds = fits['condition'].dropna().unique()
+    def _per_cond(v, name):
+        if isinstance(v, dict):
+            missing = [c for c in conds if c not in v]
+            if missing:
+                raise ValueError(f'turnover_rates: no {name} for condition(s) {missing}')
+            return {c: float(v[c]) for c in conds}
+        return {c: float(v) for c in conds}
+    mu = (_per_cond(growth_rate, 'growth_rate') if growth_rate is not None
+          else {c: np.log(2) / t for c, t in _per_cond(doubling_time, 'doubling_time').items()})
+
+    channels = [channels] if isinstance(channels, str) else list(channels)
+    quant, se = _mask_unobserved(quant, se, observed, use_imputed, 'turnover_rates')
+    logp, logp_se = _combine_channels(quant, se, samples, channels, 'turnover_rates')
+    m, m_se, n = _weighted_mean_by_condition(logp, logp_se, condition, min_points,
+                                             absolute_sigma)
+    long = (m.stack(future_stack=True).rename('log_abundance').to_frame()
+             .join(m_se.stack(future_stack=True).rename('log_abundance_se'))
+             .join(n.stack(future_stack=True).rename('n_abundance')))
+    long.index.names = ['condition', 'Protein.Group']
+
+    out = fits.join(long, on=['condition', 'Protein.Group'])
+    out['n_abundance'] = out['n_abundance'].fillna(0).astype(int)
+    out['growth_rate'] = out['condition'].map(mu)
+    out['k_deg'] = out['k'] - out['growth_rate']
+    out['k_deg_se'] = out['k_se']
+    with np.errstate(divide='ignore', invalid='ignore'):
+        pos = out['k_deg'] > 0
+        out['deg_half_life'] = (np.log(2) / out['k_deg']).where(pos)
+        out['deg_half_life_se'] = (np.log(2) * out['k_deg_se'] / out['k_deg'] ** 2).where(pos)
+        out['log_k_syn'] = np.log(out['k']) + out['log_abundance']
+        out['log_k_syn_se'] = np.sqrt((out['k_se'] / out['k']) ** 2
+                                      + out['log_abundance_se'] ** 2)
+    out['k_syn'] = np.exp(out['log_k_syn'])
+    return out
+
+
+def compare_rates(rates, pairs=None):
+    """Compare degradation and synthesis rates between conditions, per protein.
+
+    z-tests with Benjamini-Hochberg adjustment within each comparison and
+    rate: degradation on the difference ``k_deg_a - k_deg_b``; synthesis on
+    the log ratio ``log k_syn_a - log k_syn_b``. With the same growth rate in
+    both conditions the degradation test equals :func:`compare_turnover`'s.
+
+    Parameters
+    ----------
+    rates : DataFrame
+        Output of :func:`turnover_rates`.
+    pairs : list[tuple[str, str]] or None
+        ``(focal, reference)`` pairs; default all pairs of conditions.
+
+    Returns
+    -------
+    dict[str, DataFrame]
+        Keyed ``'{focal}_vs_{reference}'``; indexed by protein with
+        ``k_deg_<cond>``, ``deg_diff``, ``deg_diff_se``, ``deg_z``,
+        ``deg_P.value``, ``deg_adj.P.Val``, ``k_syn_<cond>``,
+        ``syn_log2_ratio``, ``syn_log2_ratio_se``, ``syn_z``,
+        ``syn_P.value``, ``syn_adj.P.Val``.
+    """
+    from scipy import stats
+    piv = {c: rates.pivot(index='Protein.Group', columns='condition', values=c)
+           for c in ['k_deg', 'k_deg_se', 'k_syn', 'log_k_syn', 'log_k_syn_se']}
+    conds = sorted(piv['k_deg'].columns)
+    if pairs is None:
+        pairs = [(b, a) for i, a in enumerate(conds) for b in conds[i + 1:]]
+    out = {}
+    for focal, ref in pairs:
+        d = pd.DataFrame(index=piv['k_deg'].index)
+        d[f'k_deg_{focal}'], d[f'k_deg_{ref}'] = piv['k_deg'][focal], piv['k_deg'][ref]
+        d['deg_diff'] = d[f'k_deg_{focal}'] - d[f'k_deg_{ref}']
+        d['deg_diff_se'] = np.sqrt(piv['k_deg_se'][focal] ** 2 + piv['k_deg_se'][ref] ** 2)
+        d['deg_z'] = d['deg_diff'] / d['deg_diff_se']
+        d['deg_P.value'] = 2 * stats.norm.sf(np.abs(d['deg_z']))
+        d['deg_adj.P.Val'] = _bh(d['deg_P.value'])
+        d[f'k_syn_{focal}'], d[f'k_syn_{ref}'] = piv['k_syn'][focal], piv['k_syn'][ref]
+        ln_diff = piv['log_k_syn'][focal] - piv['log_k_syn'][ref]
+        ln_se = np.sqrt(piv['log_k_syn_se'][focal] ** 2 + piv['log_k_syn_se'][ref] ** 2)
+        d['syn_log2_ratio'] = ln_diff / np.log(2)
+        d['syn_log2_ratio_se'] = ln_se / np.log(2)
+        d['syn_z'] = ln_diff / ln_se
+        d['syn_P.value'] = 2 * stats.norm.sf(np.abs(d['syn_z']))
+        d['syn_adj.P.Val'] = _bh(d['syn_P.value'])
+        out[f'{focal}_vs_{ref}'] = d
+    return out
+
+
+def _bh(p):
+    """Benjamini-Hochberg adjusted p-values (NaNs passed through)."""
+    p = np.asarray(p, dtype=float)
+    out = np.full_like(p, np.nan)
+    ok = np.isfinite(p)
+    if ok.any():
+        pv = p[ok]
+        order = np.argsort(pv)
+        ranked = pv[order] * len(pv) / np.arange(1, len(pv) + 1)
+        adj = np.minimum.accumulate(ranked[::-1])[::-1]
+        res = np.empty_like(pv)
+        res[order] = np.minimum(adj, 1.0)
+        out[ok] = res
+    return out
+
+
+def compare_turnover(fits, pairs=None):
+    """Compare turnover rates between conditions, per protein.
+
+    z-test on the difference of rates, ``z = (k_a - k_b) /
+    sqrt(se_a**2 + se_b**2)``, with Benjamini-Hochberg adjustment within
+    each comparison.
+
+    Parameters
+    ----------
+    fits : DataFrame
+        Output of :func:`fit_turnover`.
+    pairs : list[tuple[str, str]] or None
+        ``(focal, reference)`` pairs; default all pairs of conditions.
+
+    Returns
+    -------
+    dict[str, DataFrame]
+        Keyed ``'{focal}_vs_{reference}'``; indexed by protein with
+        ``k_<focal>``, ``k_<reference>``, ``log2_ratio``, ``diff``,
+        ``diff_se``, ``z``, ``P.value``, ``adj.P.Val``.
+    """
+    from scipy import stats
+    k = fits.pivot(index='Protein.Group', columns='condition', values='k')
+    se = fits.pivot(index='Protein.Group', columns='condition', values='k_se')
+    conds = sorted(k.columns)
+    if pairs is None:
+        pairs = [(b, a) for i, a in enumerate(conds) for b in conds[i + 1:]]
+    out = {}
+    for focal, ref in pairs:
+        d = pd.DataFrame(index=k.index)
+        d[f'k_{focal}'], d[f'k_{ref}'] = k[focal], k[ref]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            d['log2_ratio'] = np.log2(k[focal] / k[ref])
+        d['diff'] = k[focal] - k[ref]
+        d['diff_se'] = np.sqrt(se[focal] ** 2 + se[ref] ** 2)
+        d['z'] = d['diff'] / d['diff_se']
+        d['P.value'] = 2 * stats.norm.sf(np.abs(d['z']))
+        d['adj.P.Val'] = _bh(d['P.value'])
+        out[f'{focal}_vs_{ref}'] = d
+    return out
 
 
 # GO analysis
