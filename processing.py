@@ -938,9 +938,9 @@ def limma_covariate_correct(data, limma_df, covariate_series, coef_col):
 
     # outer product: runs × proteins  →  subtract
     correction = np.outer(cov_aligned.values, coefs.values)
-    corrected = data.copy()
-    corrected.values[:] = data.values - correction
-    return corrected
+    # A new frame, not a write into .values (read-only under pandas >= 3).
+    return pd.DataFrame(data.to_numpy(dtype=float) - correction,
+                        index=data.index, columns=data.columns)
 
 
 def run_limma_multicond_cov(pcadf, output_tsv, conditions, reference_condition,
@@ -1388,9 +1388,8 @@ def propagate_batch_correction_se(se_df, coef_se, covariate_series):
     cov_aligned = covariate_series.reindex(se_df.index).fillna(0.0)
 
     added_variance = np.outer(cov_aligned.values ** 2, coef_se_aligned.values ** 2)
-    out = se_df.copy()
-    out.values[:] = np.sqrt(se_df.values ** 2 + added_variance)
-    return out
+    return pd.DataFrame(np.sqrt(se_df.to_numpy(dtype=float) ** 2 + added_variance),
+                        index=se_df.index, columns=se_df.columns)
 
 
 def run_limpa_mds(quant, se, output_csv, top=500, rscript='Rscript'):
