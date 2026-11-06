@@ -80,13 +80,75 @@ results = pio.run_pipeline(
 # results['peptide_se']     — precursor-level SEs from dpcImpute (manual use)
 ```
 
-Output files are written to `./analysis_out/plots/` and `./analysis_out/tables/`.
+Outputs are written stage by stage to `./analysis_out/stages/` (see "Staged
+analysis" below). Calling `run_pipeline` again reuses every stage whose outputs
+are current for its arguments, so changing e.g. `run_cut` reruns run QC and the
+stages after it only; `recompute=True` reruns everything. Any stage parameter
+without its own argument can be set with `overrides={stage: {param: value}}`.
+
+---
+
+## Staged analysis
+
+The pipeline is a sequence of stages. Each reads only its own parameters and
+the outputs of the stages it depends on, and writes everything it produces
+to `OUT/stages/<id>/` — data, plots, tables and `stage.json` (a key hashing
+its parameters, the keys of its inputs and the size/mtime of any input file;
+a summary; a manifest of plots and tables). A stage whose recorded key
+matches the current one is *current*; changing a parameter makes that stage
+and everything that reads it *stale*, nothing else. A stage is computed in
+`stages/<id>.new/` and swapped in only on success, so a failed or cancelled
+rerun leaves the previous outputs whole.
+
+| Stage | Reads | Does |
+|---|---|---|
+| `load` | report | read report, drop runs by name, q-value filters, contaminant removal; per-run identification counts, duplicate runs (identical content) |
+| `qc` | load | sample metadata; which runs go forward: excluded samples, duplicates, minimum proteins, run cut (smooth-min / GMM / manual; over all runs, per condition or per batch; peptides or protein groups), per-run keep/drop overrides; QC matrix |
+| `features` | qc | feature cut (smooth-min / max missing / none) |
+| `quant` | qc | limpa `dpc`/`dpcQuant` (protein EList saved for DE) |
+| `dea` | qc, quant | limpa `dpcDE` on the saved quantification; corrected matrices |
+| `explore` | load, qc, features, quant, dea | PCA, SE-weighted MDS, ID depth box/violin, volcano (selectable) |
+| `go` *(optional)* | qc, features, dea | GO enrichment |
+| `rna` *(optional)* | features, dea | RNA–protein correlation |
+| `turnover` *(optional, multiplexed)* | qc, features, quant, dea | fraction new, turnover, synthesis/degradation |
+
+Parameters, types, defaults and help for every stage are defined once, in
+`options.py` (standard library only): `python process.py describe` prints them
+as JSON (the autodiann UI builds its form from this). The analysis config
+lives in `OUT/analysis.json`:
+
+```json
+{"version": 1,
+ "stages":  {"load": {"report": "/x/report.parquet"}, "qc": {"run_cut": "gmm", "samples": [...]}},
+ "enabled": {"go": true, "rna": false, "turnover": false}}
+```
+
+Missing parameters take their defaults. Stages for a label-free report write
+to `stages/<id>/main/`; for a multiplexed report to `stages/<id>/channels/` and,
+with `sum_channels`, `stages/<id>/total/` (`turnover` to `stages/turnover/`).
+
+```bash
+python process.py run OUT                   # every stale stage
+python process.py run OUT --through dea     # stale stages up to dea
+python process.py run OUT --stages qc       # qc (even if current) + stale upstream
+python process.py status OUT                # state of every stage (JSON)
+python process.py check OUT                 # validate OUT/analysis.json
+```
+
+From Python: `pio.run_stages(OUT, stages=['qc'])`, `pio.options.status(OUT)`,
+`pio.load_results(OUT)` (the `run_pipeline` result dict from finished stages),
+`pio.build_config(report, ...)` (a config from `run_pipeline`-style arguments).
+
+When a stage's computation changes, bump its `code` number in `options.py`
+so outputs written by older code show as stale.
 
 ---
 
 ## Command-line interface
 
-`process.py` is directly executable:
+`process.py` is directly executable. The form below configures an analysis
+from flags (written to `OUT/analysis.json`) and runs every stale stage; see
+"Staged analysis" for `run` / `status` / `check` / `describe`.
 
 ```bash
 # All pairwise comparisons (no --reference-condition needed)
@@ -143,9 +205,11 @@ python process.py report.parquet ./out \
 | `--go-ontology` | `BP` | `BP`, `CC`, `MF`, or `ALL`. |
 | `--no-missingness-covariate` | covariate=True | Remove global missingness term from the DEA design. |
 | `--min-proteins-per-run` | `2000` | Minimum proteins per run; runs below this are dropped. |
+| `--run-cut none\|smooth-min\|gmm\|manual` | `none` | Data-driven cut on identified peptides per run (after `--min-proteins-per-run`); see "Run cut" under step 3. |
 | `--pval-thresh` | `0.01` | P-value cutoff for DEA significance and GO gene selection. |
 | `--fc-min` / `--fc-max` | `1.0` / `6.0` | \|log2FC\| window for selecting DE proteins for GO input. |
-| `--recompute` | `False` | Force recomputation of the cached QC matrix. |
+| `--recompute` | `False` | Rerun every stage even if its outputs are current. |
+| `--set STAGE.KEY=VALUE` | — | Any stage parameter, e.g. `--set qc.run_cut_by=condition`, `--set qc.force_drop="r1 r2"`, `--set enabled.go=false`. Repeatable. |
 | `--channels`, `--sum-channels`, `--normalize-channel`, `--channel-qvalue`, `--channel-contrasts`, `--turnover-new/--turnover-old` | — | Multiplexed reports only; see "Multiplexed / pulsed SILAC reports". |
 
 `--no-normalize`, `--no-impute`, `--impute-method`, and `--normalization-method`
@@ -185,7 +249,7 @@ python process.py report.parquet ./out --metadata-csv runs.csv \
     --reference-condition ctrl
 ```
 
-**Per channel (`out/channels/`).** Each (MS run, channel) is a sample: `Run`
+**Per channel (`stages/*/channels/`).** Each (MS run, channel) is a sample: `Run`
 becomes `"{run}#{channel}"` (original kept in `MS.Run`) and the channel is an
 extra condition axis, `Condition = "{condition}_{channel}"`. Rows failing
 `Channel.Q.Value <= channel_qval` (default 0.01) are dropped. All channels are
@@ -214,7 +278,7 @@ points (a warning is printed); put time into the condition labels
 (`ctrl_t24`, ...) to compare like with like. Turnover fitting uses `time`
 separately.
 
-**Total protein (`out/total/`).** `sum_channels` adds the unlogged
+**Total protein (`stages/*/total/`).** `sum_channels` adds the unlogged
 intensities of those channels per (run, precursor) — a channel missing for
 that precursor counts as 0, and `Channel.Q.Value` is not applied, so low
 early-pulse H contributes ~0 instead of dropping the precursor — and the
@@ -227,10 +291,10 @@ a run). `normalize_channel='L'` instead normalises on that channel alone
 (e.g. a spike-in standard): quantities are rebuilt from un-normalised
 `Precursor.Quantity`, and each run is shifted by the median offset of its
 reference-channel precursors, applied to all channels of the run. The shifts
-are written to `out/channel_normalization_shifts.csv`. The reference channel
+are written to `stages/load/channel_normalization_shifts.csv`. The reference channel
 is still quantified but left out of DE contrasts.
 
-**Turnover (`out/turnover/`).** With `turnover={'new': 'H', 'old': 'M'}` and a
+**Turnover (`stages/turnover/`).** With `turnover={'new': 'H', 'old': 'M'}` and a
 numeric `time` per run (`run_metadata` / `--metadata-csv` column):
 
 - `fraction_new` = new / (new + old) per MS run and protein, from the
@@ -411,6 +475,27 @@ maximum-variance curve reaches its minimum — a natural separation between
 well-detected and sporadically detected proteins. A simpler count threshold
 can be used instead (`feature_cut=20` → drop proteins missing in >20 runs).
 
+**Run cut (optional, `run_cut=`).** After the protein filter, low-identification
+runs can be dropped by a cut on identified peptides (or protein groups,
+`qc.run_cut_metric`) per run (`run_id_counts`: unique `Stripped.Sequence` at
+`Q.Value`/`PG.Q.Value` ≤ `load.id_qval`; multiplexed reports count per MS run
+and keep or drop all its channels), over all runs or within each condition or
+batch (`qc.run_cut_by`):
+
+- `'smooth-min'` (`run_cut_smooth_min`) — Gaussian-KDE density of the counts;
+  cut at the density minimum between the lowest mode and the next mode up.
+  No cut when the smoothed density is unimodal.
+- `'gmm'` (`run_cut_gmm`) — two-component Gaussian mixture; cut where the
+  lower component's weighted density stops exceeding the upper's (between the
+  two means). No cut unless BIC prefers two components over one.
+
+- `'manual'` — drop runs below `qc.run_cut_threshold`.
+
+`qc.force_keep` / `qc.force_drop` override every run filter. Diagnostics:
+`stages/qc/run_cut_<method>.png`; every run's decision and reason is in
+`stages/qc/runs.csv`. Duplicate runs (identical precursors and quantities,
+flagged by `load`) are dropped unless `qc.drop_duplicates` is false.
+
 ### 4. Quantification — limpa (`dpc` / `dpcQuant`, no separate imputation step)
 
 `run_pipeline` quantifies via `run_limpa_pipeline`, a single R subprocess that
@@ -562,32 +647,39 @@ proteins above and below the FC window respectively.
 
 ```
 {output_dir}/
-  plots/
-    qc_quantities.png              — per-run quantity boxplots
-    qc_pg_counts_bar.png           — protein group detection counts
-    runs_per_protein.png           — detection completeness histogram
-    feature_cut_smoothed_variance.png — smooth-min feature-cut diagnostic
-    quantification_qc.png          — QC-matrix vs limpa-quantified scatter
-    pca_quantified_uncorrected.png — 3D PCA before batch correction
-    pca_quantified_corrected.png   — 3D PCA after correction
-    mds_quantified_uncorrected.png — SE-weighted MDS ("leading z-statistic") before correction
-    mds_quantified_corrected.png   — SE-weighted MDS after correction
-    volcano_{key}.png              — one per comparison (e.g. trtA_vs_ctrl)
-    rna_protein_correlation.png    — z-score scatter (if rna_path provided)
-  tables/
-    pcadf_qc.csv                   — pre-quantification QC matrix (cache)
-    limpa_input_report.parquet     — natural-scale precursor report fed to limpa
-    limpa/protein_quant.csv        — limpa-quantified protein matrix (natural log)
-    limpa/protein_se.csv           — matching per-cell standard errors
-    limpa/protein_genes.csv        — per-protein NPeptides / PropObs
-    limpa/precursor_impute.csv     — precursor-level quantities (dpcImpute)
-    limpa/precursor_se.csv         — precursor-level standard errors
-    limpa/dea/dea_{group}.tsv      — full DE result per contrast group
-    mds_quantified_uncorrected.csv — SE-weighted MDS coordinates (dim1, dim2, var_explained)
-    mds_quantified_corrected.csv
-    go_{key}_up.tsv                — GO up-enriched terms per comparison
-    go_{key}_down.tsv
+  analysis.json                    — the analysis config
+  stages/run.json                  — the last run: plan, per-stage state, errors
+  stages/<id>/stage.json           — key, parameters, upstream keys, summary, manifest
+  stages/load/
+    runs.csv                       — per run: identifications, n_quantified, duplicate_of
+    <branch>/clean.parquet         — cleaned report;  <branch>/id_counts.csv
+  stages/qc/
+    runs.csv                       — per run: metadata, kept, reason
+    run_cut_{method}.png           — run-cut fit and cutoff (per group)
+    <branch>/pcadf_qc.parquet      — QC matrix (PG.MaxLFQ, real NaNs);  samples.csv
+    <branch>/qc_quantities.png, qc_pg_counts_bar.png, qc_pg_hist.png
+  stages/features/<branch>/
+    proteins.csv                   — n_missing, kept
+    runs_per_protein.png, feature_cut_smoothed_variance.png, qc_quantities_filtered.png
+  stages/quant/<branch>/
+    quant.parquet, quant_se.parquet — limpa protein matrix (natural log) and SEs, all proteins
+    peptide_quant.parquet, peptide_se.parquet, protein_genes.csv
+    limpa/y_protein.rds            — the EList DE runs on
+    quantification_qc.png
+  stages/dea/<branch>/
+    dea_{key}.tsv                  — one per comparison, all proteins
+    corrected.parquet, corrected_se.parquet, contrasts.json
+  stages/explore/<branch>/
+    pca_quantified_{uncorrected,corrected}.png, mds_quantified_{...}.png/.csv
+    id_depth_box.png, id_depth_violin.png, id_depth_by_run.csv
+    volcano_{key}.png
+  stages/go/<branch>/go_{key}_{up,down}.tsv
+  stages/rna/<branch>/rna_protein_correlation.png
+  stages/turnover/                 — fraction_new.csv, turnover_fits.tsv, rates, plots
 ```
+
+The feature cut is applied when results are read (`load_results`) and by
+`explore` / `go` / `rna` / `turnover`; `quant` and `dea` keep every protein.
 
 ---
 
@@ -606,6 +698,9 @@ proteins above and below the FC window respectively.
 | `split_by_group(pcadf, clean, batches, conditions)` | Stratify matrices by batch / condition |
 | `harmony_correct(pcadf, batch_key, n_comps)` | Harmony PCA-space batch correction |
 | `feature_cut_smooth_min(pcadf, cutoff, plot)` | Smooth-min NaN-count feature filter |
+| `run_id_counts(clean)` | Identified protein groups / peptides per run |
+| `run_cut_smooth_min(values)` | Run cut at the KDE valley above the lowest mode |
+| `run_cut_gmm(values)` | Run cut at the 2-component Gaussian-mixture crossover |
 | `run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript)` | limpa quantification (`dpc`/`dpcQuant`/`dpcImpute`) + DEA (`dpcDE`); contrast groups may carry a `block` Series and a `contrasts` matrix; used by `run_pipeline` |
 | `detect_channels(df)` | Channel names in a report (`[]` when label-free) |
 | `normalize_to_channel(df, channel, channel_qval)` | Normalise all channels of each run on one reference (spike-in) channel |
@@ -637,6 +732,8 @@ proteins above and below the FC window respectively.
 | `plot_pca_3d(pcadf, batches, conditions, clean_bybatch, …)` | Interactive 3D PCA scatter coloured by batch/condition (unweighted) |
 | `plot_mds_se(coords, batches, conditions, colors, run_labels)` | SE-weighted MDS scatter from `run_limpa_mds` coordinates, same coloring conventions as `plot_pca_3d` |
 | `plot_volcano(limma_df, coef_col, pval_col, highlight)` | Volcano plot with optional gene highlights |
+| `plot_id_depth_by_condition(counts, kind)` | Per-condition box or violin plots of IDs per run |
+| `plot_run_cut(values, method, cut)` | Run-cut histogram with fit and cutoff |
 | `plot_std_vs_median(pca_bycondition, conditions, genes_interest)` | Per-gene std vs median, split by condition |
 | `leiden_sweep(data, n_comps, n_neighbors)` | Leiden clustering quality sweep (silhouette score) |
 | `plot_turnover_curves(frac, frac_se, time, condition, fits, proteins)` | Fraction-new vs time with fitted curves |
@@ -665,7 +762,17 @@ proteins above and below the FC window respectively.
 
 | Function | Description |
 |---|---|
-| `run_pipeline(report_path, output_dir, *, …)` | Full pipeline from report to GO enrichment |
+| `run_pipeline(report_path, output_dir, *, …)` | Full pipeline from report to GO enrichment (runs the stale stages) |
+| `build_config(report_path, *, …)` | The analysis config for `run_pipeline`-style arguments |
+
+### `stages` / `options`
+
+| Function | Description |
+|---|---|
+| `stages.run(out, stages=None, through=None, force=False)` | Run the analysis in `out` (`pio.run_stages`) |
+| `stages.load_results(out)` | `run_pipeline`'s result dict from finished stages |
+| `options.describe()` / `defaults()` / `resolve(config)` | Stage spec, default config, validated parameters |
+| `options.status(out)` | State of every stage (current / stale and why / missing / failed) |
 
 ---
 

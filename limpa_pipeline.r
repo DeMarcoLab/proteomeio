@@ -10,6 +10,10 @@
 #   report_path  : DIA-NN report (.parquet or .tsv), precursor-level,
 #                  UNLOGGED (natural intensity scale), already restricted by
 #                  the caller to the runs/protein-groups it wants quantified.
+#                  Quantification saves the protein EList as
+#                  <output_dir>/y_protein.rds; giving that .rds file here
+#                  skips quantification and runs DE only. A manifest with no
+#                  rows quantifies only.
 #   output_dir   : Directory for quantification outputs.
 #   manifest_csv : CSV with one row per DEA contrast group, columns:
 #                    design_csv  - path to a CSV: rows = raw DIA-NN Run
@@ -62,33 +66,48 @@ LN2 <- log(2)
 # ---------------------------------------------------------------------
 # Quantification (once)
 # ---------------------------------------------------------------------
-y.prec <- readDIANN(report_path,
-                    qty.column = "Precursor.Normalised",
-                    q.columns  = c("Q.Value", "Lib.Q.Value", "Lib.PG.Q.Value"),
-                    q.cutoffs  = 0.01)
+if (grepl("\\.rds$", report_path)) {
+    y.protein <- readRDS(report_path)
+    cat("limpa quantification read from", report_path, "\n")
+} else {
+    y.prec <- readDIANN(report_path,
+                        qty.column = "Precursor.Normalised",
+                        q.columns  = c("Q.Value", "Lib.Q.Value", "Lib.PG.Q.Value"),
+                        q.cutoffs  = 0.01)
 
-y.prec <- filterNonProteotypicPeptides(y.prec)
-y.prec <- filterCompoundProteins(y.prec)
-y.prec <- filterSingletonPeptides(y.prec, min.n.peptides = 2)
+    # limpa's filters fail cryptically on an empty EList (e.g. filterSingletonPeptides:
+    # "argument 2 is not a vector"), so report counts and stop clearly instead.
+    check_prec <- function(y, step) {
+        cat(sprintf("  precursors after %-22s: %d\n", step, nrow(y)))
+        if (nrow(y) == 0)
+            stop(sprintf("no precursors left after %s (report: %s)", step, report_path))
+        y
+    }
+    y.prec <- check_prec(y.prec, "readDIANN (q <= 0.01)")
+    y.prec <- check_prec(filterNonProteotypicPeptides(y.prec), "proteotypic filter")
+    y.prec <- check_prec(filterCompoundProteins(y.prec), "compound-protein filter")
+    y.prec <- check_prec(filterSingletonPeptides(y.prec, min.n.peptides = 2), "singleton filter")
 
-dpcest <- dpc(y.prec)
+    dpcest <- dpc(y.prec)
 
-y.protein <- dpcQuant(y.prec, protein.id = "Protein.Group", dpc = dpcest)
-y.prec.imp <- dpcImpute(y.prec, dpc = dpcest)
+    y.protein <- dpcQuant(y.prec, protein.id = "Protein.Group", dpc = dpcest)
+    y.prec.imp <- dpcImpute(y.prec, dpc = dpcest)
 
-write.csv(y.protein$E * LN2,
-          file.path(out_dir, "protein_quant.csv"))
-write.csv(y.protein$other$standard.error * LN2,
-          file.path(out_dir, "protein_se.csv"))
-write.csv(y.protein$genes, file.path(out_dir, "protein_genes.csv"))
-write.csv(y.prec.imp$E * LN2,
-          file.path(out_dir, "precursor_impute.csv"))
-write.csv(y.prec.imp$other$standard.error * LN2,
-          file.path(out_dir, "precursor_se.csv"))
+    write.csv(y.protein$E * LN2,
+              file.path(out_dir, "protein_quant.csv"))
+    write.csv(y.protein$other$standard.error * LN2,
+              file.path(out_dir, "protein_se.csv"))
+    write.csv(y.protein$genes, file.path(out_dir, "protein_genes.csv"))
+    write.csv(y.prec.imp$E * LN2,
+              file.path(out_dir, "precursor_impute.csv"))
+    write.csv(y.prec.imp$other$standard.error * LN2,
+              file.path(out_dir, "precursor_se.csv"))
 
-cat("limpa quantification done:\n")
-cat("  proteins  :", nrow(y.protein),  "x", ncol(y.protein),  "\n")
-cat("  precursors:", nrow(y.prec.imp), "x", ncol(y.prec.imp), "\n")
+    cat("limpa quantification done:\n")
+    cat("  proteins  :", nrow(y.protein),  "x", ncol(y.protein),  "\n")
+    cat("  precursors:", nrow(y.prec.imp), "x", ncol(y.prec.imp), "\n")
+    saveRDS(y.protein, file.path(out_dir, "y_protein.rds"))
+}
 
 # ---------------------------------------------------------------------
 # Differential expression (once per manifest row)

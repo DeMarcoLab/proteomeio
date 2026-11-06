@@ -2,7 +2,7 @@
 proteomeio.plotting
 ===================
 Plotting functions: PG counts, boxplots, 3-D PCA, volcano, std-vs-median,
-Leiden clustering sweep.
+Leiden clustering sweep, identification depth and run-cut diagnostics.
 """
 
 import warnings
@@ -60,8 +60,10 @@ def plot_pg_hist(counts, figsize_per_batch=(6, 4)):
         axes = [axes]
     for ax, b in zip(axes, batches):
         subset = counts[counts['Batch'] == b]
+        # A KDE needs two distinct values in every hue group.
+        kde = bool(subset.groupby('Batch_Condition')['n_proteins'].nunique().min() > 1)
         sns.histplot(data=subset, x='n_proteins', hue='Batch_Condition',
-                     bins=40, kde=True, ax=ax)
+                     bins=40, kde=kde, ax=ax)
         ax.set_title(f'Batch: {b}')
         ax.set_xlabel('Number of proteins')
         ax.set_ylabel('Frequency')
@@ -722,3 +724,131 @@ def plot_growth_rate_fit(fits, estimate, bins=80, figsize=(6.5, 4.2)):
     fig.tight_layout()
     return fig
 
+
+
+_ID_METRICS = [('n_protein_groups', 'protein groups'), ('n_peptides', 'peptides')]
+_ID_PALETTE = ['#4878CF', '#D65F5F', '#6ACC65', '#B47CC7', '#C4AD66', '#77BEDB']
+
+
+def plot_id_depth_by_condition(counts, kind='box', conditions=None, metrics=None,
+                               figsize_per_metric=(6.5, 4.8)):
+    """Identified protein groups / peptides per run, one box or violin per condition.
+
+    Parameters
+    ----------
+    counts : DataFrame
+        One row per run with a ``Condition`` column and the metric columns
+        (output of :func:`proteomeio.processing.run_id_counts`).
+    kind : str
+        ``'box'`` or ``'violin'``. Runs are overlaid as points either way.
+    conditions : list or None
+        Condition order (default: sorted).
+    metrics : list of (column, label) or None
+        Default: protein groups and peptides.
+
+    The panel title gives the Kruskal-Wallis p across conditions when there
+    are two or more.
+    """
+    from scipy import stats
+
+    metrics = metrics or _ID_METRICS
+    groups = conditions or sorted(counts['Condition'].dropna().unique())
+    fig, axes = plt.subplots(1, len(metrics), squeeze=False,
+                             figsize=(figsize_per_metric[0] * len(metrics),
+                                      figsize_per_metric[1]))
+    for ax, (col, nice) in zip(axes.ravel(), metrics):
+        data = [counts.loc[counts['Condition'] == g, col].to_numpy(float) for g in groups]
+        pos = [i for i, vals in enumerate(data, start=1) if len(vals)]
+        colors = [_ID_PALETTE[(i - 1) % len(_ID_PALETTE)] for i in pos]
+        if kind == 'violin':
+            # violinplot needs 2+ distinct values per group for a KDE
+            vpos = [i for i in pos if len(np.unique(data[i - 1])) > 1]
+            if vpos:
+                vp = ax.violinplot([data[i - 1] for i in vpos], positions=vpos, widths=0.7,
+                                   showextrema=False, showmedians=True)
+                for body, i in zip(vp['bodies'], vpos):
+                    body.set_facecolor(_ID_PALETTE[(i - 1) % len(_ID_PALETTE)])
+                    body.set_edgecolor('black')
+                    body.set_linewidth(0.6)
+                    body.set_alpha(0.45)
+                vp['cmedians'].set_color('black')
+                vp['cmedians'].set_linewidth(1.4)
+        else:
+            bp = ax.boxplot([data[i - 1] for i in pos], positions=pos, widths=0.55,
+                            patch_artist=True, showfliers=False,
+                            medianprops=dict(color='black', lw=1.4))
+            for patch, colr in zip(bp['boxes'], colors):
+                patch.set_facecolor(colr)
+                patch.set_alpha(0.45)
+        for i, colr in zip(pos, colors):
+            vals = data[i - 1]
+            jitter = np.linspace(-0.13, 0.13, len(vals))
+            ax.plot(i + jitter, vals, 'o', ms=4, color=colr,
+                    markeredgecolor='white', markeredgewidth=0.4, zorder=3)
+            ax.annotate(f'n={len(vals)}', (i, vals.max()), textcoords='offset points',
+                        xytext=(0, 7), ha='center', fontsize=8, color='#444444')
+        title = f'{nice.capitalize()} per run by condition'
+        nonempty = [d for d in data if len(d)]
+        if len(nonempty) > 1 and len(np.unique(np.concatenate(nonempty))) > 1:
+            title += f'\nKruskal-Wallis p = {stats.kruskal(*nonempty).pvalue:.3g}'
+        ax.set_xticks(range(1, len(groups) + 1), groups,
+                      rotation=30 if len(groups) > 4 else 0,
+                      ha='right' if len(groups) > 4 else 'center')
+        ax.set_xlabel('condition')
+        ax.set_ylabel(f'identified {nice} per run')
+        ax.set_title(title, fontsize=11)
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+        ax.grid(False)
+    fig.suptitle('Identification depth by condition', fontsize=12)
+    fig.tight_layout()
+    return fig
+
+
+def plot_run_cut(values, method, cut, label='identified peptides per run',
+                 bins=30, figsize=(7.5, 4.5), ax=None, title=None):
+    """Histogram of a per-run metric with the run-cut fit and cutoff.
+
+    *cut* is the dict from :func:`proteomeio.processing.run_cut_smooth_min`
+    (KDE overlay) or :func:`proteomeio.processing.run_cut_gmm` (component
+    densities), or ``{'cutoff': x}`` for a manual threshold; *method* is
+    ``'smooth-min'``, ``'gmm'`` or ``'manual'``. Draws into *ax* when given.
+    """
+    from scipy.stats import norm
+
+    x = np.asarray(values, dtype=float)
+    cutoff = cut.get('cutoff', np.nan)
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.figure
+    ax.hist(x, bins=bins, density=True, color='#BBBBBB', edgecolor='white',
+            label=f'runs (n={len(x)})')
+    if method == 'gmm' and cut.get('means') is not None:
+        grid = np.linspace(x.min() - 0.1 * np.ptp(x), x.max() + 0.1 * np.ptp(x), 400)
+        for (w, m, s), colr, name in zip(zip(cut['weights'], cut['means'], cut['sds']),
+                                         ('#D65F5F', '#4878CF'), ('lower', 'upper')):
+            ax.plot(grid, w * norm.pdf(grid, m, s), '--', color=colr, lw=1.4,
+                    label=f'{name} component (mean {m:.0f}, w {w:.2f})')
+        sub = f'BIC 1 comp {cut["bic1"]:.1f}, 2 comp {cut["bic2"]:.1f}'
+    elif len(cut.get('grid', [])):
+        ax.plot(cut['grid'], cut['density'], color='black', lw=1.2, label='smoothed density')
+        sub = f'{len(cut["peaks"])} density peak(s)'
+    else:
+        sub = ''
+    n_drop = int((x < cutoff).sum()) if np.isfinite(cutoff) else 0
+    if np.isfinite(cutoff):
+        ax.axvline(cutoff, color='black', ls=':', lw=1.5,
+                   label=f'cutoff {cutoff:.0f} (drops {n_drop} run(s))')
+    else:
+        reason = cut.get('reason') or 'no lower mode'
+        ax.plot([], [], ' ', label=f'no cut: {reason}')
+    ax.set_xlabel(label)
+    ax.set_ylabel('density')
+    ax.set_title((title or f'Run cut ({method})') + (f'\n{sub}' if sub else ''), fontsize=11)
+    ax.legend(fontsize=8, frameon=False)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.grid(False)
+    fig.tight_layout()
+    return fig

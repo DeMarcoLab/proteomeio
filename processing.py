@@ -126,24 +126,15 @@ def remove_contam_precursors(clean, contam_tag='cRAP',
     crap = clean.loc[mask_crap].copy()
     noncrap = clean.loc[~mask_crap].copy()
 
-    # Build key set from cRAP rows
-    crap_keys_df = crap.dropna(subset=merge_cols)
-    if decimals is not None:
-        crap_keys = set(zip(*(crap_keys_df[c].round(decimals) for c in merge_cols)))
-    else:
-        crap_keys = set(zip(*(crap_keys_df[c] for c in merge_cols)))
+    # Rows of non-contaminant groups whose precursor key (m/z, RT window)
+    # matches a contaminant row exactly.
+    def _keys(df):
+        k = df[merge_cols].copy()
+        return k.round(decimals) if decimals is not None else k
 
-    def _row_key(r):
-        if any(pd.isna(r[c]) for c in merge_cols):
-            return None
-        vals = [round(r[c], decimals) if decimals is not None else r[c]
-                for c in merge_cols]
-        return tuple(vals)
-
-    match_mask = noncrap.apply(
-        lambda r: (_row_key(r) in crap_keys) if _row_key(r) is not None else False,
-        axis=1,
-    )
+    crap_keys = _keys(crap.dropna(subset=merge_cols)).drop_duplicates()
+    hit = _keys(noncrap).merge(crap_keys.assign(_hit=True), on=merge_cols, how='left')['_hit']
+    match_mask = pd.Series(hit.notna().to_numpy(), index=noncrap.index)
     exclude_groups = set(noncrap.loc[match_mask, 'Protein.Group'].dropna().unique())
 
     out = clean.loc[~clean['Protein.Group'].isin(exclude_groups)].copy()
@@ -359,11 +350,12 @@ def build_pcadf(clean, min_runs=0, quan_col='PG.MaxLFQ'):
         [c for c in cols if c != 'log.Q.Value']
     ).mean().reset_index()
 
-    runs = list(set(fullprotdf['RunID']))
-    prots = list(set(fullprotdf['Protein.Group']))
-    pcadf = pd.DataFrame(np.nan, index=runs, columns=prots)
-    for _, row in fullprotdf.iterrows():
-        pcadf.loc[row['RunID'], row['Protein.Group']] = row[quan_col]
+    pcadf = fullprotdf.pivot_table(index='RunID', columns='Protein.Group',
+                                   values=quan_col, aggfunc='first', dropna=False)
+    pcadf = pcadf.reindex(index=sorted(fullprotdf['RunID'].unique()),
+                          columns=sorted(fullprotdf['Protein.Group'].unique())).astype(float)
+    pcadf.index.name = None
+    pcadf.columns.name = None
     pcadf[pcadf == 0] = np.nan
 
     return fullprotdf, pcadf
@@ -622,7 +614,7 @@ def knn_impute(pcadf, n_neighbors=5, weights='uniform', metric='correlation', mi
     return result
 
 
-def feature_cut_smooth_min(pcadf, cutoff=None, plot=True):
+def feature_cut_smooth_min(pcadf, cutoff=None, plot=True, sigma=10):
     """Select features whose NaN count is at or below the smoothed-minimum cutoff.
 
     For each feature (column) of *pcadf* computes the per-NaN-count maximum
@@ -639,6 +631,8 @@ def feature_cut_smooth_min(pcadf, cutoff=None, plot=True):
     plot : bool, optional
         If True (default), display the 2-D variance/NaN-count heatmap with
         marginal histograms and the smoothed max-variance overlay.
+    sigma : float, optional
+        Gaussian smoothing of the per-NaN-count maximum variance (default 10).
 
     Returns
     -------
@@ -678,7 +672,7 @@ def feature_cut_smooth_min(pcadf, cutoff=None, plot=True):
             xs_max = np.array([iv.mid for iv in maxs.index.astype('interval')])
             ys_max = maxs.values
 
-        ys_smooth = gaussian_filter1d(ys_max.astype(float), sigma=10)
+        ys_smooth = gaussian_filter1d(ys_max.astype(float), sigma=sigma)
         idx_min = int(np.nanargmin(ys_smooth))
         x_min = xs_max[idx_min]
     else:
@@ -755,6 +749,122 @@ def feature_cut_smooth_min(pcadf, cutoff=None, plot=True):
     print(f'NaN threshold (smoothed variance minimum): {x_min}')
     print(f'Keeping {keep_mask.sum()} / {len(keep_mask)} features')
     return proteins_to_keep
+
+
+# Run-level identification depth and run cuts
+def run_id_counts(clean, run_col='Run', qval=0.01, pg_qval=0.01):
+    """Identified protein groups and peptides per run.
+
+    Counts unique ``Protein.Group`` and ``Stripped.Sequence`` per *run_col*
+    among precursors with ``Q.Value <= qval`` and ``PG.Q.Value <= pg_qval``
+    (each filter applied only when its column is present). Contaminants are
+    counted unless already removed from *clean*. Runs that lose every
+    identification to the filters are kept with zero counts.
+
+    Returns
+    -------
+    DataFrame indexed by *run_col* with ``n_protein_groups``, ``n_peptides``
+    and, when present in *clean*, ``Batch`` and ``Condition``.
+    """
+    sub = clean
+    if 'Q.Value' in sub.columns:
+        sub = sub[sub['Q.Value'] <= qval]
+    if 'PG.Q.Value' in sub.columns:
+        sub = sub[sub['PG.Q.Value'] <= pg_qval]
+    pep_col = 'Stripped.Sequence' if 'Stripped.Sequence' in sub.columns else 'Precursor.Id'
+    counts = (sub.groupby(run_col)
+                 .agg(n_protein_groups=('Protein.Group', 'nunique'),
+                      n_peptides=(pep_col, 'nunique'))
+                 .reindex(sorted(clean[run_col].unique()))
+                 .fillna(0).astype(int))
+    counts.index.name = run_col
+    meta = [c for c in ('Batch', 'Condition') if c in clean.columns]
+    if meta:
+        counts = counts.join(clean.drop_duplicates(run_col).set_index(run_col)[meta])
+    return counts
+
+
+def run_cut_smooth_min(values, bw_method=None, min_prominence=0.05, grid_size=512):
+    """Run cut at the density valley above the lowest mode of a per-run metric.
+
+    Run-level analogue of :func:`feature_cut_smooth_min`: the per-run metric
+    (e.g. identified peptides) is smoothed with a Gaussian KDE (*bw_method*
+    as in :class:`scipy.stats.gaussian_kde`; ``None`` = Scott's rule). Peaks
+    with prominence below *min_prominence* x the highest density are ignored.
+    With two or more peaks, the cutoff is the density minimum between the
+    lowest peak (the low-identification mode) and the next one up. Runs below
+    the cutoff are dropped.
+
+    Returns
+    -------
+    dict with ``cutoff`` (NaN when the smoothed density is unimodal, i.e.
+    nothing to cut), ``grid``, ``density`` and ``peaks`` (grid indices).
+    """
+    from scipy.stats import gaussian_kde
+    from scipy.signal import find_peaks
+
+    x = np.asarray(values, dtype=float)
+    out = {'cutoff': np.nan, 'grid': np.array([]), 'density': np.array([]),
+           'peaks': np.array([], dtype=int), 'reason': ''}
+    if len(x) < 3 or np.ptp(x) == 0:
+        out['reason'] = 'too few distinct runs to smooth'
+        return out
+    pad = 0.1 * np.ptp(x)
+    grid = np.linspace(x.min() - pad, x.max() + pad, grid_size)
+    dens = gaussian_kde(x, bw_method=bw_method)(grid)
+    peaks, _ = find_peaks(np.r_[0, dens, 0], prominence=min_prominence * dens.max())
+    peaks = peaks - 1
+    out.update(grid=grid, density=dens, peaks=peaks)
+    if len(peaks) < 2:
+        out['reason'] = 'smoothed density is unimodal'
+        return out
+    lo, nxt = peaks[0], peaks[1]
+    out['cutoff'] = float(grid[lo + np.argmin(dens[lo:nxt + 1])])
+    return out
+
+
+def run_cut_gmm(values, require_bimodal=True, random_state=0):
+    """Run cut from a two-component Gaussian mixture on a per-run metric.
+
+    Fits a 2-component :class:`sklearn.mixture.GaussianMixture` and cuts where
+    the lower-mean component's weighted density stops predominating over the
+    higher-mean one: the crossover of ``w_lo N(x; mu_lo, sd_lo)`` and
+    ``w_hi N(x; mu_hi, sd_hi)`` between the two means. Runs below it are
+    dropped. With *require_bimodal*, no cut is made unless BIC prefers two
+    components over one.
+
+    Returns
+    -------
+    dict with ``cutoff`` (NaN when no cut is made), ``means``, ``sds``,
+    ``weights`` (lower component first), ``bic1``, ``bic2`` and ``reason``.
+    """
+    from scipy.stats import norm
+    from sklearn.mixture import GaussianMixture
+
+    x = np.asarray(values, dtype=float)
+    out = {'cutoff': np.nan, 'means': None, 'sds': None, 'weights': None,
+           'bic1': np.nan, 'bic2': np.nan, 'reason': ''}
+    if len(x) < 4 or np.ptp(x) == 0:
+        out['reason'] = 'too few distinct runs to fit a mixture'
+        return out
+    X = x.reshape(-1, 1)
+    g1 = GaussianMixture(1, random_state=random_state).fit(X)
+    g2 = GaussianMixture(2, n_init=5, random_state=random_state).fit(X)
+    order = np.argsort(g2.means_.ravel())
+    mu = g2.means_.ravel()[order]
+    sd = np.sqrt(g2.covariances_.ravel()[order])
+    w = g2.weights_[order]
+    out.update(means=mu, sds=sd, weights=w, bic1=g1.bic(X), bic2=g2.bic(X))
+    if require_bimodal and out['bic2'] >= out['bic1']:
+        out['reason'] = 'BIC prefers one component'
+        return out
+    grid = np.linspace(mu[0], mu[1], 2001)
+    lo_wins = w[0] * norm.pdf(grid, mu[0], sd[0]) > w[1] * norm.pdf(grid, mu[1], sd[1])
+    if lo_wins.all() or not lo_wins.any():
+        out['reason'] = 'one component predominates throughout'
+        return out
+    out['cutoff'] = float(grid[np.argmin(lo_wins)])  # first point the upper mode wins
+    return out
 
 
 # Read imputed data
@@ -1232,6 +1342,12 @@ def limma_batch_correct(imputed, limma_df, coef_prefix='Coef.'):
 def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscript'):
     """Run limpa quantification and DE via ``limpa_pipeline.r`` (one subprocess).
 
+    Quantification also saves the protein-level EList as
+    ``output_dir/y_protein.rds``. Passing that ``.rds`` as *report_path* runs
+    DE only (on the saved quantification); passing no *contrast_groups*
+    quantifies only. The ``protein_*``/``peptide_*`` results are returned only
+    when quantification ran.
+
     Replaces the old imputation (:func:`iterative_impute`/:func:`knn_impute`)
     + limma (:func:`run_limma_multicond_cov`) flow. Quantification
     (``dpc``/``dpcQuant``/``dpcImpute``) runs exactly once; differential
@@ -1335,24 +1451,21 @@ def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscrip
         print(result.stderr)
         raise RuntimeError(f'limpa_pipeline.r failed (exit {result.returncode})')
 
-    protein_quant = pd.read_csv(os.path.join(output_dir, 'protein_quant.csv'), index_col=0).T
-    protein_se = pd.read_csv(os.path.join(output_dir, 'protein_se.csv'), index_col=0).T
-    protein_genes = pd.read_csv(os.path.join(output_dir, 'protein_genes.csv'), index_col=0)
-    peptide_quant = pd.read_csv(os.path.join(output_dir, 'precursor_impute.csv'), index_col=0).T
-    peptide_se = pd.read_csv(os.path.join(output_dir, 'precursor_se.csv'), index_col=0).T
-
     dea = {}
     for group in contrast_groups:
         name = group['name']
         output_tsv = os.path.join(dea_dir, f'dea_{name}.tsv')
         dea[name] = read_limma(output_tsv, drop_rows=['X'])
+    if str(report_path).endswith('.rds'):
+        return {'dea': dea}
 
+    read = lambda f: pd.read_csv(os.path.join(output_dir, f), index_col=0)  # noqa: E731
     return {
-        'protein_quant': protein_quant,
-        'protein_se': protein_se,
-        'protein_genes': protein_genes,
-        'peptide_quant': peptide_quant,
-        'peptide_se': peptide_se,
+        'protein_quant': read('protein_quant.csv').T,
+        'protein_se': read('protein_se.csv').T,
+        'protein_genes': read('protein_genes.csv'),
+        'peptide_quant': read('precursor_impute.csv').T,
+        'peptide_se': read('precursor_se.csv').T,
         'dea': dea,
     }
 
