@@ -1384,6 +1384,10 @@ def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscrip
             Run -> block id (e.g. the MS run of each channel-sample in a
             multiplexed experiment). Passed to ``dpcDE(..., block=)`` so the
             within-block correlation is estimated and accounted for.
+        ``treat_lfc`` : float, optional
+            limma ``treat`` threshold (|log2 FC|); 0 / absent: ``eBayes``.
+        ``p_adjust`` : str, optional
+            p-value adjustment method (default ``'BH'``).
         ``contrasts`` : DataFrame, optional
             Contrast matrix, index = ``'(Intercept)'`` + ``design.columns``,
             one column per contrast. Each contrast gets
@@ -1435,9 +1439,13 @@ def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscrip
         if group.get('contrasts') is not None:
             row['contrasts_csv'] = os.path.join(output_dir, f'contrasts_{name}.csv')
             group['contrasts'].to_csv(row['contrasts_csv'])
+        if group.get('treat_lfc'):
+            row['treat_lfc'] = float(group['treat_lfc'])
+        if group.get('p_adjust'):
+            row['p_adjust'] = str(group['p_adjust'])
         manifest_rows.append(row)
     manifest_cols = ['design_csv', 'output_tsv', 'conditions']
-    manifest_cols += [c for c in ('block_csv', 'contrasts_csv')
+    manifest_cols += [c for c in ('block_csv', 'contrasts_csv', 'treat_lfc', 'p_adjust')
                       if any(c in r for r in manifest_rows)]
     manifest = pd.DataFrame(manifest_rows, columns=manifest_cols)
     manifest_csv = os.path.join(output_dir, 'manifest.csv')
@@ -1456,7 +1464,7 @@ def run_limpa_pipeline(report_path, output_dir, contrast_groups, rscript='Rscrip
         name = group['name']
         output_tsv = os.path.join(dea_dir, f'dea_{name}.tsv')
         dea[name] = read_limma(output_tsv, drop_rows=['X'])
-    if str(report_path).endswith('.rds'):
+    if str(report_path).endswith(('.rds', '.csv')):
         return {'dea': dea}
 
     read = lambda f: pd.read_csv(os.path.join(output_dir, f), index_col=0)  # noqa: E731
@@ -2517,3 +2525,240 @@ def go_enrichment_clusterprofiler(
     finally:
         if tmp_root is not None:
             shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Normalisation, outliers, covariate regression, contrasts (analysis steps)
+# ---------------------------------------------------------------------------
+
+def normalize_median(logmat, reference='shared', min_shared=50):
+    """Median-centre the samples (columns) of a log intensity matrix.
+
+    Each sample is shifted by the median over features of (value - feature
+    mean). *reference* ``'shared'`` uses only features measured in every
+    sample (falling back to all when fewer than *min_shared*). Returns
+    ``(normalised, shifts)``."""
+    ref = logmat
+    if reference == 'shared':
+        complete = logmat.dropna()
+        if len(complete) >= min_shared:
+            ref = complete
+    shifts = ref.sub(ref.mean(axis=1), axis=0).median(axis=0, skipna=True).fillna(0.0)
+    return logmat - shifts, shifts
+
+
+def normalize_quantile(logmat):
+    """Quantile normalisation that keeps missing values missing (as limma's
+    normalizeQuantiles): each sample's observed values are mapped, by rank,
+    onto the mean quantile function of all samples."""
+    vals = logmat.to_numpy(float)
+    n = max(int(np.isfinite(vals).sum(axis=0).max()), 1)
+    grid = np.linspace(0, 1, n)
+    qf = []
+    for j in range(vals.shape[1]):
+        v = np.sort(vals[np.isfinite(vals[:, j]), j])
+        if len(v) == 0:
+            continue
+        qf.append(np.interp(grid, np.linspace(0, 1, len(v)), v))
+    target = np.mean(qf, axis=0)
+    out = np.full_like(vals, np.nan)
+    for j in range(vals.shape[1]):
+        ok = np.isfinite(vals[:, j])
+        m = ok.sum()
+        if m == 0:
+            continue
+        ranks = pd.Series(vals[ok, j]).rank(method='average').to_numpy()
+        out[ok, j] = np.interp((ranks - 0.5) / m, grid, target)
+    return pd.DataFrame(out, index=logmat.index, columns=logmat.columns)
+
+
+def normalize_vsn(logmat, work_dir, rscript='Rscript'):
+    """VSN (R vsn::justvsn) on a natural-log intensity matrix; returns natural
+    log values on vsn's glog scale (approximately log for large intensities)."""
+    os.makedirs(work_dir, exist_ok=True)
+    inp, outp = os.path.join(work_dir, 'vsn_in.csv'), os.path.join(work_dir, 'vsn_out.csv')
+    np.exp(logmat).to_csv(inp)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'normalize_vsn.r')
+    res = subprocess.run([rscript, script, inp, outp], capture_output=True, text=True)
+    print(res.stdout)
+    if res.returncode != 0:
+        print(res.stderr)
+        raise RuntimeError(f'normalize_vsn.r failed (exit {res.returncode}); is the R '
+                           'package vsn installed?')
+    out = pd.read_csv(outp, index_col=0) * math.log(2)
+    os.remove(inp)
+    os.remove(outp)
+    out.columns = logmat.columns
+    return out.reindex(index=logmat.index)
+
+
+def _robust_z(x, min_scale=0.0):
+    """(x - median) / (1.4826 MAD), the scale at least *min_scale*."""
+    x = pd.Series(x, dtype=float)
+    med = x.median()
+    mad = max((x - med).abs().median() * 1.4826, min_scale)
+    if not np.isfinite(mad) or mad == 0:
+        return x * 0.0
+    return (x - med) / mad
+
+
+def outlier_stats(mat, groups=None, n_pcs=3):
+    """Per-sample outlier statistics of a samples x proteins log matrix.
+
+    ``median_corr``: median Pearson correlation with the other samples (of
+    the same group when *groups* is given); ``corr_z`` its robust z-score
+    (scale at least 0.005).
+    ``pca_dist``: distance from the median in the first *n_pcs* principal
+    components (proteins measured in every sample, centred), each scaled by
+    its MAD; ``pca_z`` its robust z-score."""
+    groups = pd.Series(groups if groups is not None else 'all', index=mat.index).astype(str)
+    out = pd.DataFrame(index=mat.index)
+    corr = mat.T.corr(min_periods=10)
+    mc, cz = pd.Series(np.nan, index=mat.index), pd.Series(np.nan, index=mat.index)
+    for g in groups.unique():
+        idx = groups.index[groups == g]
+        if len(idx) < 3:
+            continue
+        c = corr.loc[idx, idx].copy()
+        np.fill_diagonal(c.values, np.nan)
+        mc[idx] = c.median(axis=1)
+        # Replicates often agree to the third decimal; a floor on the scale keeps
+        # tiny differences in correlation from looking like outliers.
+        cz[idx] = _robust_z(mc[idx], min_scale=0.005)
+    out['median_corr'], out['corr_z'] = mc, cz
+    complete = mat.dropna(axis=1)
+    pz = pd.Series(np.nan, index=mat.index)
+    dist = pd.Series(np.nan, index=mat.index)
+    if complete.shape[1] >= 10 and len(mat) >= 4:
+        from sklearn.decomposition import PCA as _PCA
+        x = complete - complete.mean()
+        k = min(n_pcs, len(mat) - 1, complete.shape[1])
+        pcs = pd.DataFrame(_PCA(n_components=k).fit_transform(x), index=mat.index)
+        for g in groups.unique():
+            idx = groups.index[groups == g]
+            if len(idx) < 4:
+                continue
+            sub = pcs.loc[idx]
+            scaled = (sub - sub.median()) / ((sub - sub.median()).abs().median() * 1.4826
+                                             ).replace(0, np.nan)
+            dist[idx] = np.sqrt((scaled.fillna(0) ** 2).sum(axis=1))
+            pz[idx] = _robust_z(dist[idx])
+    out['pca_dist'], out['pca_z'] = dist, pz
+    return out
+
+
+def regress_covariates(y, design, remove):
+    """Remove covariate effects by ordinary least squares, per protein (as
+    limma's removeBatchEffect, with the condition terms kept in the model).
+
+    y : samples x proteins (log); design : samples x terms, without an
+    intercept (one is added); remove : the design columns to subtract.
+    Proteins with missing values are fitted on their measured samples.
+    Returns ``(corrected, coef, coef_se)`` (coef / coef_se: proteins x
+    removed terms)."""
+    X = np.column_stack([np.ones(len(design)), design.to_numpy(float)])
+    cols = ['(Intercept)'] + list(design.columns)
+    ridx = [cols.index(c) for c in remove]
+    Y = y.reindex(design.index).to_numpy(float)
+    coef = np.full((Y.shape[1], len(ridx)), np.nan)
+    se = np.full_like(coef, np.nan)
+    complete = np.isfinite(Y).all(axis=0)
+    p = X.shape[1]
+
+    def fit(Xs, Ys):
+        xtx_inv = np.linalg.pinv(Xs.T @ Xs)
+        b = xtx_inv @ Xs.T @ Ys
+        resid = Ys - Xs @ b
+        dof = max(Xs.shape[0] - np.linalg.matrix_rank(Xs), 1)
+        s2 = (resid ** 2).sum(axis=0) / dof
+        return b, np.sqrt(np.outer(np.diag(xtx_inv), s2))
+
+    if complete.any():
+        b, s = fit(X, Y[:, complete])
+        coef[complete] = b[ridx].T
+        se[complete] = s[ridx].T
+    for j in np.where(~complete)[0]:
+        ok = np.isfinite(Y[:, j])
+        if ok.sum() <= p:
+            continue
+        b, s = fit(X[ok], Y[ok, j:j + 1])
+        coef[j] = b[ridx, 0]
+        se[j] = s[ridx, 0]
+    coef = pd.DataFrame(coef, index=y.columns, columns=remove)
+    coef_se = pd.DataFrame(se, index=y.columns, columns=remove)
+    effect = design[remove].to_numpy(float) @ np.nan_to_num(coef.to_numpy()).T
+    corrected = y.reindex(design.index) - effect
+    return corrected.reindex(y.index), coef, coef_se
+
+
+def parse_contrasts(lines, conditions):
+    """Custom contrasts ("name = expr" or "expr", one per entry) as weights
+    over condition means: ``{name: {condition: weight}}``.
+
+    Expressions are linear combinations of condition names with numbers,
+    + - * / and parentheses, e.g. ``(d7 + d14)/2 - d0``."""
+    import ast
+    import re as _re
+
+    names = sorted(conditions, key=len, reverse=True)
+    out = {}
+    for line in lines:
+        name, sep, expr = line.partition('=')
+        if not sep:
+            name, expr = '', line
+        name, expr = name.strip(), expr.strip()
+        placeholders = {}
+        text = expr
+        for i, c in enumerate(names):
+            ph = f'__c{i}__'
+            pat = r'(?<![A-Za-z0-9_.])' + _re.escape(c) + r'(?![A-Za-z0-9_.])'
+            if _re.search(pat, text):
+                text = _re.sub(pat, ph, text)
+                placeholders[ph] = c
+        try:
+            tree = ast.parse(text, mode='eval').body
+        except SyntaxError:
+            raise ValueError(f'contrast {line!r}: not a valid expression')
+
+        def ev(n):
+            if isinstance(n, ast.Name):
+                if n.id not in placeholders:
+                    raise ValueError(f'contrast {line!r}: {n.id!r} is not a condition '
+                                     f'({", ".join(conditions)})')
+                return {placeholders[n.id]: 1.0}
+            if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+                return {'': float(n.value)}
+            if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+                v = ev(n.operand)
+                return {k: -x for k, x in v.items()} if isinstance(n.op, ast.USub) else v
+            if isinstance(n, ast.BinOp):
+                a, b = ev(n.left), ev(n.right)
+                if isinstance(n.op, (ast.Add, ast.Sub)):
+                    s = 1 if isinstance(n.op, ast.Add) else -1
+                    r = dict(a)
+                    for k, x in b.items():
+                        r[k] = r.get(k, 0.0) + s * x
+                    return r
+                const = lambda d: set(d) <= {''}  # noqa: E731
+                if isinstance(n.op, ast.Mult) and (const(a) or const(b)):
+                    c, v = (a, b) if const(a) else (b, a)
+                    return {k: x * c.get('', 0.0) for k, x in v.items()}
+                if isinstance(n.op, ast.Div) and const(b) and b.get('', 0.0) != 0:
+                    return {k: x / b[''] for k, x in a.items()}
+            raise ValueError(f'contrast {line!r}: only sums of condition means times '
+                             'numbers are allowed')
+
+        w = {k: v for k, v in ev(tree).items() if k and abs(v) > 1e-12}
+        if '' in ev(tree) and abs(ev(tree)[''] or 0) > 1e-12:
+            raise ValueError(f'contrast {line!r}: has a constant term')
+        if not w:
+            raise ValueError(f'contrast {line!r}: involves no condition')
+        if abs(sum(w.values())) > 1e-9:
+            print(f'  Warning: contrast {line!r} weights do not sum to zero '
+                  '(it is not a comparison between conditions)')
+        key = name or expr.replace(' ', '')
+        key = _re.sub(r'[^A-Za-z0-9_.+-]+', '_', key).strip('_') or f'contrast{len(out) + 1}'
+        if key in out:
+            raise ValueError(f'contrast name {key!r} is used twice')
+        out[key] = w
+    return out

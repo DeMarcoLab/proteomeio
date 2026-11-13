@@ -80,75 +80,123 @@ results = pio.run_pipeline(
 # results['peptide_se']     — precursor-level SEs from dpcImpute (manual use)
 ```
 
-Outputs are written stage by stage to `./analysis_out/stages/` (see "Staged
-analysis" below). Calling `run_pipeline` again reuses every stage whose outputs
-are current for its arguments, so changing e.g. `run_cut` reruns run QC and the
-stages after it only; `recompute=True` reruns everything. Any stage parameter
-without its own argument can be set with `overrides={stage: {param: value}}`.
+Outputs are written step by step to `./analysis_out/nodes/` (see "Analysis
+as a tree of steps" below). Calling `run_pipeline` again reuses every step whose
+outputs are current for its arguments, so changing e.g. `run_cut` reruns the
+run cut and the steps after it only; `recompute=True` reruns everything. Any
+step parameter without its own argument can be set with
+`overrides={step: {param: value}}` (e.g. `{'normalize': {'skip': False,
+'method': 'quantile'}}`; version-1 stage names such as `qc` still work).
 
 ---
 
-## Staged analysis
+## Analysis as a tree of steps
 
-The pipeline is a sequence of stages. Each reads only its own parameters and
-the outputs of the stages it depends on, and writes everything it produces
-to `OUT/stages/<id>/` — data, plots, tables and `stage.json` (a key hashing
-its parameters, the keys of its inputs and the size/mtime of any input file;
-a summary; a manifest of plots and tables). A stage whose recorded key
-matches the current one is *current*; changing a parameter makes that stage
-and everything that reads it *stale*, nothing else. A stage is computed in
-`stages/<id>.new/` and swapped in only on success, so a failed or cancelled
-rerun leaves the previous outputs whole.
+An analysis is a tree of **nodes**: each node is one step with its parameters,
+and a node's children continue the analysis from it. Two children of one node
+are two **branches**, e.g. the same data with two run cuts or two
+normalisations, analysed side by side. **Plot** nodes hang off a data node,
+never have children, and never branch.
 
-| Stage | Reads | Does |
+Steps exchange **artifacts** (`clean`: the filtered precursor report, `runs`:
+run decisions, `qcmat`: the QC matrix, `quant`: the protein matrix, `de`:
+differential abundance, `matrix`: the corrected matrix, ...). A node reads each
+artifact it needs from its nearest ancestor that provides it. A skipped node
+provides nothing, so the data passes through it; multiplex-only steps are
+skipped the same way on a label-free report.
+
+A node's **key** hashes its step, the step's code version, its parameters (and
+the size/mtime of any input file) and the keys of the nodes it reads. Its
+outputs are written to `OUT/nodes/<step>/<key>/` (data, plots, tables and
+`stage.json`: key, parameters, the keys it read, a summary and a manifest).
+So a node is *current* when that folder exists; editing a node makes it and
+everything reading from it *stale*, nothing else; and two branches whose
+upstream nodes are identical share those outputs. A node is computed in
+`<key>.new/` and swapped in only on success; a failed node blocks the nodes
+that read it, and independent ones still run.
+
+| Step | Reads | Does |
 |---|---|---|
-| `load` | report | read report, drop runs by name, q-value filters, contaminant removal; per-run identification counts, duplicate runs (identical content) |
-| `qc` | load | sample metadata; which runs go forward: excluded samples, duplicates, minimum proteins, run cut (smooth-min / GMM / manual; over all runs, per condition or per batch; peptides or protein groups), per-run keep/drop overrides; QC matrix |
-| `features` | qc | feature cut (smooth-min / max missing / none) |
-| `quant` | qc | limpa `dpc`/`dpcQuant` (protein EList saved for DE) |
-| `dea` | qc, quant | limpa `dpcDE` on the saved quantification; corrected matrices |
-| `explore` | load, qc, features, quant, dea | PCA, SE-weighted MDS, ID depth box/violin, volcano (selectable) |
-| `go` *(optional)* | qc, features, dea | GO enrichment |
-| `rna` *(optional)* | features, dea | RNA–protein correlation |
-| `turnover` *(optional, multiplexed)* | qc, features, quant, dea | fraction new, turnover, synthesis/degradation |
+| `read` | report | read the report, drop runs by name; channels, duplicate runs |
+| `channel_norm` *(multiplexed)* | report | normalise every channel on a spike-in channel |
+| `channel_split` *(multiplexed)* | report | per-channel samples, or total protein (summed channels); fork it to analyse both |
+| `precursor_filter` | report | q-value filters, log transform |
+| `peptide_filter` | clean | proteotypic, minimum peptides, unmodified, charges |
+| `contaminants` | clean | contaminant protein groups and groups sharing their precursors |
+| `samples` | clean | samples table (condition, batch, subject, covariates, pulse time, include), overrides, identification counts |
+| `run_filter` | runs | duplicate runs, minimum proteins |
+| `run_cut` | runs | smooth-min / GMM / manual cut on identifications |
+| `qc_matrix` | clean, runs | samples x protein groups matrix (PG.MaxLFQ, missing kept) |
+| `outlier_qc` | qcmat, runs | median correlation and PCA distance (robust z, within condition) |
+| `feature_cut` | qcmat | smooth-min / max missing |
+| `normalize` | clean, qcmat | median, quantile or VSN normalisation of precursor intensities |
+| `quant` | clean, qcmat | limpa `dpcQuant`, or PG.MaxLFQ + KNN / iterative imputation (sensitivity checks) |
+| `de_fit` | qcmat, quant | limpa `dpcDE` (limma for imputed matrices): pairwise / reference / vs-mean / custom contrasts, subject blocking, sample covariates, `treat`, p-adjust method, minimum observations |
+| `correct` | quant (de) | regress batch / missingness / covariates out (coefficients from the DE fit, or its own regression), SEs propagated |
+| `enrich` | de | ORA or GSEA on GO / KEGG / Reactome (clusterProfiler), or g:Profiler ORA |
+| `cluster_profiles` | de, quant | k-means / hierarchical clusters of condition-mean profiles |
+| `rna_corr` | quant | RNA-protein correlation |
+| `turnover_fit`, `growth_rate`, `turnover_rates` *(multiplexed)* | quant, runs | fraction new and turnover fits; growth rate; synthesis / degradation |
 
-Parameters, types, defaults and help for every stage are defined once, in
+Plot steps (`plot_ids`, `plot_quantities`, `plot_pg_counts`, `plot_pg_hist`,
+`plot_id_depth`, `plot_missingness`, `plot_missing_vs_intensity`, `plot_cv`,
+`plot_rank_abundance`, `plot_sample_corr`, `plot_runs_per_protein`,
+`plot_quant_qc`, `plot_pca`, `plot_mds`, `plot_volcano`, `plot_pval_hist`,
+`plot_ma`, `plot_se_trend`, `plot_de_overlap`, `plot_de_heatmap`,
+`plot_enrich_dot`) draw from the node they hang off: a PCA under the
+quantification shows the uncorrected matrix, under the correction the
+corrected one.
+
+Steps, parameters, types, defaults and help are defined once, in
 `options.py` (standard library only): `python process.py describe` prints them
-as JSON (the autodiann UI builds its form from this). The analysis config
-lives in `OUT/analysis.json`:
+as JSON with the default workflows (the autodiann UI builds its page from
+this). The config lives in `OUT/analysis.json`:
 
 ```json
-{"version": 1,
- "stages":  {"load": {"report": "/x/report.parquet"}, "qc": {"run_cut": "gmm", "samples": [...]}},
- "enabled": {"go": true, "rna": false, "turnover": false}}
+{"version": 2,
+ "nodes": {"n1": {"step": "read", "parent": null, "params": {"report": "/x/report.parquet"}},
+           "n2": {"step": "precursor_filter", "parent": "n1", "params": {}},
+           "n7": {"step": "run_cut", "parent": "n6", "params": {"run_cut": "gmm"}, "skip": false},
+           "p1": {"step": "plot_pca", "parent": "n12", "params": {}}},
+ "order": ["n1", "n2", "...", "p1"],
+ "ui": {"hidden": []}}
 ```
 
-Missing parameters take their defaults. Stages for a label-free report write
-to `stages/<id>/main/`; for a multiplexed report to `stages/<id>/channels/` and,
-with `sum_channels`, `stages/<id>/total/` (`turnover` to `stages/turnover/`).
+Missing parameters take their defaults. Version-1 configs (one parameter set
+per stage, outputs in `stages/<id>/`) convert with `python options.py migrate
+OUT`; their old outputs are not reused (`python options.py gc OUT --legacy`
+deletes them).
 
 ```bash
-python process.py run OUT                   # every stale stage
-python process.py run OUT --through dea     # stale stages up to dea
-python process.py run OUT --stages qc       # qc (even if current) + stale upstream
-python process.py status OUT                # state of every stage (JSON)
+python process.py run OUT                   # every node that is not current
+python process.py run OUT --through n12     # what is not current up to node n12
+python process.py run OUT --nodes n7,n9     # n7 and n9 (even if current, with their plots)
+python process.py run OUT --stages run_cut  # every node of a step
+python process.py status OUT                # state of every node (JSON)
 python process.py check OUT                 # validate OUT/analysis.json
+python options.py gc OUT                    # delete outputs no node refers to
 ```
 
-From Python: `pio.run_stages(OUT, stages=['qc'])`, `pio.options.status(OUT)`,
-`pio.load_results(OUT)` (the `run_pipeline` result dict from finished stages),
-`pio.build_config(report, ...)` (a config from `run_pipeline`-style arguments).
+From Python: `pio.run_stages(OUT, nodes=['n7'])`, `pio.options.status(OUT)`,
+`pio.options.fork(config, 'n7', params={'run_cut': 'gmm'})` (a branch beside
+n7 with everything below it), `pio.options.remove(config, node)`,
+`pio.load_results(OUT)` (the `run_pipeline` result dict from the main line of
+finished nodes), `pio.build_config(report, ...)` (the default workflow from
+`run_pipeline`-style arguments).
 
-When a stage's computation changes, bump its `code` number in `options.py`
-so outputs written by older code show as stale.
+When a step's computation changes, bump its `code` number in `options.py`
+so outputs written by older code show as stale. Tests:
+`python -m unittest discover -s proteomeio/tests` from the folder holding
+`proteomeio` (the R calls are replaced by stand-ins).
 
 ---
 
 ## Command-line interface
 
-`process.py` is directly executable. The form below configures an analysis
-from flags (written to `OUT/analysis.json`) and runs every stale stage; see
-"Staged analysis" for `run` / `status` / `check` / `describe`.
+`process.py` is directly executable. The form below configures the default
+workflow from flags (written to `OUT/analysis.json`) and runs every node that
+is not current; see "Analysis as a tree of steps" for `run` / `status` /
+`check` / `describe`.
 
 ```bash
 # All pairwise comparisons (no --reference-condition needed)
@@ -769,10 +817,12 @@ The feature cut is applied when results are read (`load_results`) and by
 
 | Function | Description |
 |---|---|
-| `stages.run(out, stages=None, through=None, force=False)` | Run the analysis in `out` (`pio.run_stages`) |
-| `stages.load_results(out)` | `run_pipeline`'s result dict from finished stages |
-| `options.describe()` / `defaults()` / `resolve(config)` | Stage spec, default config, validated parameters |
-| `options.status(out)` | State of every stage (current / stale and why / missing / failed) |
+| `stages.run(out, nodes=None, through=None, stages=None, force=False)` | Run the analysis in `out` (`pio.run_stages`) |
+| `stages.load_results(out)` | `run_pipeline`'s result dict from finished nodes |
+| `options.describe()` / `template(...)` / `resolve(config)` | Step catalog, default workflows, the checked tree |
+| `options.fork(config, node)` / `remove(config, node)` | Branch a workflow / delete a branch |
+| `options.status(out)` | State of every node (current / stale and why / missing / failed / blocked) |
+| `options.gc(out)` / `migrate_v1(config)` | Delete unreferenced outputs / convert a version-1 config |
 
 ---
 
@@ -913,8 +963,10 @@ wrappers. They do not need to be invoked directly.
 
 | Script | Called by | Description |
 |---|---|---|
-| `limpa_pipeline.r` | `run_limpa_pipeline` | **Current.** limpa quantification (`readDIANN`→`dpc`→`dpcQuant`→`dpcImpute`, once) + DEA (`dpcDE`→`eBayes`, once per contrast group, optional `block` and `contrasts.fit`); used by `run_pipeline` |
+| `limpa_pipeline.r` | `run_limpa_pipeline` | **Current.** limpa quantification (`readDIANN`→`dpc`→`dpcQuant`→`dpcImpute`, once) + DEA (`dpcDE`→`eBayes` or `treat`, once per contrast group, optional `block` and `contrasts.fit`; a complete matrix CSV instead of a report is fitted with `lmFit`); used by `run_pipeline` |
 | `limpa_mds.r` | `run_limpa_mds` | **Current.** SE-weighted MDS coordinates via `limpa::plotMDSUsingSEs(..., plot=FALSE)`; used by `run_pipeline` |
+| `enrich.r` | the `enrich` step | **Current.** ORA (`enrichGO` / `enrichKEGG` / `enrichPathway`) or GSEA (`gseGO` / `gseKEGG` / `gsePathway`) with UniProt mapping through the OrgDb, optional `simplify` |
+| `normalize_vsn.r` | `normalize_vsn` | **Current.** `vsn::justvsn` on a precursor intensity matrix |
 | `clusterprofiler_go.r` | `go_enrichment_clusterprofiler` | enrichGO with optional universe |
 | `limma.r` | `run_limma` *(deprecated)* | Pairwise limma with batch indicators |
 | `limma_cov.r` | `run_limma_with_cov` *(deprecated)* | Limma with continuous covariates |

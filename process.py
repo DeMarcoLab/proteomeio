@@ -6,17 +6,17 @@ End-to-end proteomics pipeline: DIA-NN report → QC → limpa quantification
 (dpcDE, batch + missingness in one model, precision-weighted by quantification
 SEs) → GO enrichment.
 
-The pipeline runs as independent stages (:mod:`proteomeio.stages`, parameters
-in :mod:`proteomeio.options`) whose outputs are kept in ``OUT/stages/``;
-:func:`run_pipeline` builds the analysis config from its arguments, runs the
-stages that are not current, and returns the results as Python objects.
+The pipeline runs as a tree of steps (:mod:`proteomeio.stages`, catalog and
+tree in :mod:`proteomeio.options`) whose outputs are kept in ``OUT/nodes/``;
+:func:`run_pipeline` builds the default workflow from its arguments, runs the
+nodes that are not current, and returns the results as Python objects.
 
 Command line::
 
-    process.py REPORT OUT [options]          configure from flags and run (legacy)
-    process.py run OUT [--stages a,b] [--through X] [--force]
+    process.py REPORT OUT [options]          configure from flags and run
+    process.py run OUT [--nodes a,b] [--through X] [--stages step,...] [--force]
                                              run the analysis in OUT/analysis.json
-    process.py status OUT | check OUT | describe
+    process.py status OUT | check OUT | migrate OUT | gc OUT | describe
 """
 from __future__ import annotations
 
@@ -83,6 +83,28 @@ def _covariates_mapping(extra):
     return {str(r): {str(c): float(v) for c, v in row.items()} for r, row in df.iterrows()}
 
 
+_V1_STAGES = ('load', 'qc', 'features', 'quant', 'dea', 'explore', 'go', 'rna', 'turnover')
+
+
+def _report_multiplexed(report_path):
+    """Whether a report has two or more channels (reads the Channel column only)."""
+    try:
+        if str(report_path).endswith('.parquet'):
+            import pyarrow.parquet as pq
+            f = pq.ParquetFile(report_path)
+            if 'Channel' not in f.schema_arrow.names:
+                return False
+            ch = f.read(columns=['Channel']).column('Channel').to_pandas()
+        else:
+            head = pd.read_csv(report_path, sep='\t', nrows=0)
+            if 'Channel' not in head.columns:
+                return False
+            ch = pd.read_csv(report_path, sep='\t', usecols=['Channel'])['Channel']
+        return len([c for c in ch.dropna().astype(str).unique() if c.strip()]) >= 2
+    except (OSError, ValueError):
+        return None
+
+
 def build_config(
     report_path, *, run_metadata=None, batch_substrings=None, condition_substrings=None,
     reference_condition=None, contam_keywords=None, rna_path=None,
@@ -92,27 +114,42 @@ def build_config(
     min_proteins_per_run=2000, run_cut=None, pval_thresh=0.01, fc_range=(1.0, 6.0),
     channels=None, sum_channels=None, normalize_channel=None, channel_qval=0.01,
     channel_contrasts=('within', 'interaction', 'between'), turnover=None,
-    overrides=None,
+    overrides=None, multiplexed=None,
 ) -> dict:
-    """The analysis config (``analysis.json``) for :func:`run_pipeline`'s arguments.
+    """The analysis config (``analysis.json``, the default workflow) for
+    :func:`run_pipeline`'s arguments.
 
-    *overrides*: ``{stage: {param: value}}`` applied last, for any parameter in
-    :mod:`proteomeio.options` (e.g. ``{'qc': {'run_cut_by': 'condition'}}``).
+    *overrides*: ``{step: {param: value}}`` applied last to every node of a
+    step (see ``process.py describe``; e.g. ``{'run_cut': {'run_cut_by':
+    'condition'}}``). Version-1 stage names (``qc``, ``dea``, ...) are also
+    accepted and mapped. *multiplexed*: None reads the report's Channel column.
     """
-    cfg = opt.defaults()
-    st = cfg['stages']
-    st['load'].update(
-        report=str(report_path),
-        contam_keywords=(list(opt.DEFAULT_CONTAM_KEYWORDS) if contam_keywords is None
-                         else list(contam_keywords)),
-        remove_contaminants=remove_contaminants, contam_tag=contam_tag,
-        channels=list(channels or []), sum_channels=list(sum_channels or []),
-        normalize_channel=normalize_channel or '', channel_qval=channel_qval)
-    st['qc'].update(
-        samples=_samples_from_metadata(run_metadata) if run_metadata is not None else None,
-        batch_substrings=None if run_metadata is not None else batch_substrings,
-        condition_substrings=None if run_metadata is not None else condition_substrings,
-        min_proteins_per_run=min_proteins_per_run, run_cut=run_cut or 'none')
+    overrides = dict(overrides or {})
+    v1 = {sid: overrides.pop(sid) for sid in list(overrides) if sid in _V1_STAGES}
+    st = {
+        'load': dict(report=str(report_path),
+                     contam_keywords=(list(opt.DEFAULT_CONTAM_KEYWORDS) if contam_keywords is None
+                                      else list(contam_keywords)),
+                     remove_contaminants=remove_contaminants, contam_tag=contam_tag,
+                     channels=list(channels or []), sum_channels=list(sum_channels or []),
+                     normalize_channel=normalize_channel or '', channel_qval=channel_qval),
+        'qc': dict(samples=_samples_from_metadata(run_metadata) if run_metadata is not None
+                   else None,
+                   batch_substrings=None if run_metadata is not None else batch_substrings,
+                   condition_substrings=None if run_metadata is not None else condition_substrings,
+                   min_proteins_per_run=min_proteins_per_run, run_cut=run_cut or 'none'),
+        'features': {},
+        'dea': dict(dea_scheme='vs-mean' if dea_vs_mean else 'reference' if reference_condition
+                    else 'pairwise', reference_condition=reference_condition or '',
+                    missingness_covariate=missingness_covariate,
+                    extra_covariates=_covariates_mapping(extra_covariates),
+                    channel_contrasts=list(channel_contrasts)),
+        'go': dict(go_method='gseapy' if go_method == 'gseapy' else 'clusterprofiler-universe',
+                   go_organism=go_organism, go_ontology=go_ontology, pval_thresh=pval_thresh,
+                   fc_min=fc_range[0], fc_max=fc_range[1]),
+        'rna': {'rna_path': rna_path or ''},
+        'turnover': {},
+    }
     if run_metadata is not None and (batch_substrings or condition_substrings):
         print('  Warning: run_metadata provided; batch_substrings/condition_substrings ignored.')
     if feature_cut is True:
@@ -121,16 +158,7 @@ def build_config(
         st['features']['feature_cut_mode'] = 'none'
     else:
         st['features'].update(feature_cut_mode='max-missing', feature_cut_n=int(feature_cut))
-    st['dea'].update(
-        dea_scheme='vs-mean' if dea_vs_mean else 'reference' if reference_condition else 'pairwise',
-        reference_condition=reference_condition or '',
-        missingness_covariate=missingness_covariate,
-        extra_covariates=_covariates_mapping(extra_covariates),
-        channel_contrasts=list(channel_contrasts))
-    st['go'].update(go_method=go_method, go_organism=go_organism, go_ontology=go_ontology,
-                    pval_thresh=pval_thresh, fc_min=fc_range[0], fc_max=fc_range[1])
-    st['rna']['rna_path'] = rna_path or ''
-    cfg['enabled'] = {'go': bool(go_analysis), 'rna': bool(rna_path), 'turnover': bool(turnover)}
+    enabled = {'go': bool(go_analysis), 'rna': bool(rna_path), 'turnover': bool(turnover)}
     if turnover:
         as_list = lambda v: [v] if isinstance(v, str) else list(v)  # noqa: E731
         growth = turnover.get('doubling_time')
@@ -146,13 +174,27 @@ def build_config(
             doubling_time='' if growth is None else str(growth),
             pval_thresh=pval_thresh,
             min_points=turnover.get('min_points', 3), min_times=turnover.get('min_times', 1))
-    for sid, params in (overrides or {}).items():
+    for sid, params in v1.items():
         if sid == 'enabled':
-            cfg['enabled'].update(params)
+            enabled.update(params)
         else:
-            opt.stage(sid)
-            st[sid].update(params)
-    opt.resolve(cfg)
+            st.setdefault(sid, {}).update(params)
+    if 'enabled' in overrides:
+        enabled.update(overrides.pop('enabled'))
+    if multiplexed is None:
+        multiplexed = _report_multiplexed(report_path)
+    cfg = opt.migrate_v1({'version': 1, 'stages': st, 'enabled': enabled},
+                         multiplexed=multiplexed)
+    for sid, params in overrides.items():
+        s = opt.step(sid)
+        hits = [n for n in cfg['nodes'].values() if n['step'] == s['id']]
+        if not hits:
+            raise ValueError(f'override {sid}: the workflow has no {s["title"]} step')
+        for n in hits:
+            if 'skip' in params:
+                n['skip'] = bool(params['skip'])
+            n['params'].update({k: v for k, v in params.items() if k != 'skip'})
+    opt.resolve(cfg, multiplexed=multiplexed)
     return cfg
 
 
@@ -416,7 +458,11 @@ def run_pipeline(
         overrides=overrides,
     )
     os.makedirs(output_dir, exist_ok=True)
-    stages.run(output_dir, config=config, force=recompute, rscript=rscript)
+    state = stages.run(output_dir, config=config, force=recompute, rscript=rscript)
+    if state['state'] != 'done':
+        bad = {k: v.get('error') for k, v in state['nodes'].items()
+               if v.get('state') in ('failed', 'invalid', 'blocked')}
+        raise stages.StageError(f'steps failed: {bad}')
     return load_results(output_dir)
 
 
@@ -461,8 +507,8 @@ def _parse_list(value: str) -> list:
     return [v.strip() for v in value.split(',') if v.strip()]
 
 
-def _default(stage_id, key):
-    return next(f['default'] for f in opt.stage(stage_id)['fields'] if f['key'] == key)
+def _default(step_id, key):
+    return next(f['default'] for f in opt.step(step_id)['fields'] if f['key'] == key)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -514,10 +560,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # Method choices
     p.add_argument('--go-method', choices=['clusterprofiler-universe', 'gseapy'],
-                   default=_default('go', 'go_method'))
-    p.add_argument('--organism', dest='go_organism', default=_default('go', 'go_organism'),
+                   default='clusterprofiler-universe')
+    p.add_argument('--organism', dest='go_organism', default=_default('enrich', 'go_organism'),
                    choices=opt.ORGANISMS, help='Organism for GO enrichment.')
-    p.add_argument('--go-ontology', default=_default('go', 'go_ontology'),
+    p.add_argument('--go-ontology', default=_default('enrich', 'go_ontology'),
                    choices=['BP', 'CC', 'MF', 'ALL'])
 
     # DEA / QC / GO thresholds
@@ -529,20 +575,21 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Rerun every stage even if its outputs are current.')
     p.set_defaults(missingness_covariate=True)
     p.add_argument('--min-proteins-per-run', type=int,
-                   default=_default('qc', 'min_proteins_per_run'))
+                   default=_default('run_filter', 'min_proteins_per_run'))
     p.add_argument('--run-cut', choices=['none', *RUN_CUT_METHODS], default='none',
                    help='Cut low-identification runs: smooth-min (density valley), gmm '
                         '(2-component mixture crossover) or manual (--set '
                         'qc.run_cut_threshold=N).')
-    p.add_argument('--pval-thresh', type=float, default=_default('go', 'pval_thresh'))
-    p.add_argument('--fc-min', type=float, default=_default('go', 'fc_min'),
+    p.add_argument('--pval-thresh', type=float, default=_default('enrich', 'pval_thresh'))
+    p.add_argument('--fc-min', type=float, default=_default('enrich', 'fc_min'),
                    help='Minimum |log2FC| for DE gene selection.')
-    p.add_argument('--fc-max', type=float, default=_default('go', 'fc_max'),
+    p.add_argument('--fc-max', type=float, default=_default('enrich', 'fc_max'),
                    help='Maximum |log2FC| for DE gene selection.')
     p.add_argument('--set', dest='overrides', action='append', default=[],
                    metavar='STAGE.KEY=VALUE',
-                   help='Any stage parameter (see "process.py describe"), e.g. '
-                        '--set qc.run_cut_by=condition. Lists are space-separated.')
+                   help='Any step parameter (see "process.py describe"), e.g. '
+                        '--set run_cut.run_cut_by=condition, or STEP.skip=true. Lists are '
+                        'space-separated.')
 
     # Multiplexed (SILAC / plexDIA) reports; ignored for label-free reports
     mx = p.add_argument_group('multiplexed reports (SILAC / plexDIA)')
@@ -553,10 +600,10 @@ def _build_parser() -> argparse.ArgumentParser:
     mx.add_argument('--normalize-channel', default=None, metavar='CH',
                     help='Spike-in channel used (alone) for run normalisation.')
     mx.add_argument('--channel-qvalue', dest='channel_qval', type=float,
-                    default=_default('load', 'channel_qval'),
+                    default=_default('channel_split', 'channel_qval'),
                     help='Channel.Q.Value cutoff for the per-channel analysis.')
     mx.add_argument('--channel-contrasts', type=_parse_list,
-                    default=_default('dea', 'channel_contrasts'),
+                    default=_default('de_fit', 'channel_contrasts'),
                     metavar='within,interaction,between',
                     help='Per-channel DE contrast kinds.')
     mx.add_argument('--turnover-new', default=None, metavar='CH[,CH]',
@@ -582,12 +629,13 @@ def _parse_overrides(items):
         sid, dot, param = key.partition('.')
         if not (sep and dot):
             raise argparse.ArgumentTypeError(f'--set expects STAGE.KEY=VALUE, got {item!r}')
-        if sid == 'enabled':
-            out.setdefault('enabled', {})[param] = value
+        if sid == 'enabled' or sid in _V1_STAGES:
+            out.setdefault(sid, {})[param] = value
             continue
-        if not any(f['key'] == param for f in opt.stage(sid)['fields']):
+        if param != 'skip' and not any(f['key'] == param for f in opt.step(sid)['fields']):
             raise argparse.ArgumentTypeError(f'--set: {sid} has no parameter {param!r}')
-        out.setdefault(sid, {})[param] = value
+        out.setdefault(sid, {})[param] = (value.lower() in ('1', 'true', 'yes')
+                                          if param == 'skip' else value)
     return out
 
 
@@ -654,27 +702,33 @@ def _run_main(argv):
                                 description='Run the stages of the analysis in OUT '
                                             '(OUT/analysis.json).')
     p.add_argument('out')
-    p.add_argument('--stages', type=_parse_list, default=None, metavar='A,B',
-                   help='Run these stages even if current (stale upstream stages first).')
-    p.add_argument('--through', default=None, metavar='STAGE',
-                   help='Run the stale stages up to and including STAGE.')
-    p.add_argument('--force', action='store_true', help='Rerun every stage in the plan.')
+    p.add_argument('--nodes', type=_parse_list, default=None, metavar='A,B',
+                   help='Run these nodes (and their plots) even if current; what they read '
+                        'that is not current runs first.')
+    p.add_argument('--stages', type=_parse_list, default=None, metavar='STEP,...',
+                   help='As --nodes, for every node of these steps.')
+    p.add_argument('--through', default=None, metavar='NODE',
+                   help='Run what is not current up to and including NODE.')
+    p.add_argument('--force', action='store_true', help='Rerun every node in the plan.')
+    p.add_argument('--adapt', action='store_true',
+                   help='Switch to the multiplexed workflow if the report turns out to be '
+                        'multiplexed.')
     p.add_argument('--rscript', default='Rscript', metavar='PATH')
     a = p.parse_args(argv)
     try:
-        stages.run(a.out, stages=a.stages, through=a.through, force=a.force,
-                   rscript=a.rscript)
+        state = stages.run(a.out, nodes=a.nodes, stages=a.stages, through=a.through,
+                           force=a.force, rscript=a.rscript, adapt=a.adapt)
     except (stages.StageError, ValueError) as e:
         print(f'ERROR: {e}', file=sys.stderr)
         return 1
-    return 0
+    return 0 if state['state'] == 'done' else 1
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == 'run':
         return _run_main(argv[1:])
-    if argv and argv[0] in ('status', 'check', 'describe'):
+    if argv and argv[0] in ('status', 'check', 'describe', 'migrate', 'gc', 'template'):
         return opt.main(argv)
     return _legacy_main(argv)
 

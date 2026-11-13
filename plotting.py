@@ -852,3 +852,409 @@ def plot_run_cut(values, method, cut, label='identified peptides per run',
     ax.grid(False)
     fig.tight_layout()
     return fig
+
+
+# ---------------------------------------------------------------------------
+# QC, DE diagnostics and enrichment plots (analysis plot steps)
+# ---------------------------------------------------------------------------
+
+_PAL = ['#4878CF', '#D65F5F', '#6ACC65', '#B47CC7', '#C4AD66', '#77BEDB', '#E1974C',
+        '#8C8C8C', '#E377C2', '#17BECF']
+
+
+def _tidy(ax):
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.grid(False)
+
+
+def _grid(n, w=4.6, h=3.8, ncol=3):
+    ncol = max(1, min(ncol, n))
+    nrow = int(np.ceil(n / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(w * ncol, h * nrow), squeeze=False)
+    for ax in axes.ravel()[n:]:
+        ax.set_visible(False)
+    return fig, axes.ravel()[:n]
+
+
+def _cond_colors(conds):
+    u = sorted(pd.unique(pd.Series(conds).astype(str)))
+    return {c: _PAL[i % len(_PAL)] for i, c in enumerate(u)}
+
+
+def plot_id_counts(runs, metrics=(('n_peptides', 'peptides'),
+                                  ('n_protein_groups', 'protein groups'))):
+    """Identifications per run, bars coloured by whether the run is kept.
+
+    *runs*: one row per run (index = run) with the metric columns and an
+    optional boolean ``kept``."""
+    runs = runs.sort_index()
+    kept = runs['kept'].astype(bool) if 'kept' in runs else pd.Series(True, index=runs.index)
+    metrics = [(c, n) for c, n in metrics if c in runs]
+    fig, axes = plt.subplots(len(metrics), 1, squeeze=False,
+                             figsize=(max(7, 0.22 * len(runs) + 2), 3.2 * len(metrics)))
+    for ax, (col, nice) in zip(axes.ravel(), metrics):
+        ax.bar(range(len(runs)), runs[col].to_numpy(float),
+               color=np.where(kept, '#4878CF', '#CCCCCC'))
+        ax.set_ylabel(nice)
+        ax.set_xticks(range(len(runs)), runs.index, rotation=90, fontsize=6)
+        _tidy(ax)
+    axes.ravel()[0].set_title('Identifications per run (grey: dropped)', fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
+def plot_missingness_heatmap(pcadf, conditions=None, max_proteins=4000):
+    """Missing (white) / measured (dark) per sample and protein. Proteins
+    sorted by how often they are missing, samples grouped by condition."""
+    m = pcadf.notna()
+    order = m.sum(axis=0).sort_values(ascending=False).index
+    if len(order) > max_proteins:
+        order = order[np.linspace(0, len(order) - 1, max_proteins).astype(int)]
+    if conditions is not None:
+        cond = pd.Series(conditions).reindex(m.index).astype(str)
+        rows = cond.sort_values(kind='stable').index
+    else:
+        rows = m.index
+    mat = m.loc[rows, order].to_numpy(float)
+    fig, ax = plt.subplots(figsize=(10, max(3, 0.18 * len(rows) + 1.5)))
+    ax.grid(False)
+    ax.imshow(mat, aspect='auto', cmap='Greys', interpolation='nearest', vmin=0, vmax=1)
+    ax.set_yticks(range(len(rows)), [str(r) for r in rows], fontsize=6)
+    ax.set_xlabel(f'protein groups, most to least often measured (n = {m.shape[1]})')
+    frac = 1 - m.to_numpy().mean()
+    ax.set_title(f'Missing values: {frac:.1%} of the matrix', fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
+def plot_cv(pcadf, conditions, min_obs=2):
+    """Coefficient of variation (linear scale) of each protein within each
+    condition, over samples where it is measured (at least *min_obs*)."""
+    lin = np.exp(pcadf)
+    cond = pd.Series(conditions).reindex(pcadf.index).astype(str)
+    data, labels = [], []
+    for c in sorted(cond.unique()):
+        sub = lin[cond == c]
+        ok = sub.notna().sum() >= min_obs
+        cv = (sub.loc[:, ok].std() / sub.loc[:, ok].mean() * 100).dropna()
+        if len(cv):
+            data.append(cv.to_numpy())
+            labels.append(c)
+    if not data:
+        raise ValueError(f'no protein measured in {min_obs}+ samples of a condition')
+    fig, ax = plt.subplots(figsize=(max(5, 1.1 * len(data) + 2), 4.5))
+    vp = ax.violinplot(data, showextrema=False, showmedians=True)
+    for b, i in zip(vp['bodies'], range(len(data))):
+        b.set_facecolor(_PAL[i % len(_PAL)])
+        b.set_alpha(0.5)
+    for i, d in enumerate(data, start=1):
+        ax.annotate(f'median {np.median(d):.1f}%', (i, np.percentile(d, 97)), ha='center',
+                    fontsize=8, xytext=(0, 4), textcoords='offset points')
+    ax.set_xticks(range(1, len(labels) + 1), labels, rotation=30 if len(labels) > 4 else 0,
+                  ha='right' if len(labels) > 4 else 'center')
+    ax.set_ylabel('CV (%)')
+    ax.set_ylim(0, np.percentile(np.concatenate(data), 99.5) * 1.15)
+    ax.set_title('Coefficient of variation within conditions', fontsize=11)
+    _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_rank_abundance(pcadf):
+    """Mean log intensity of each protein against its rank (dynamic range)."""
+    mean = pcadf.mean().dropna().sort_values(ascending=False) / np.log(10)
+    fig, ax = plt.subplots(figsize=(6.5, 4.5))
+    ax.plot(np.arange(1, len(mean) + 1), mean.to_numpy(), '.', ms=2, color='#4878CF')
+    ax.set_xlabel('protein rank')
+    ax.set_ylabel('mean log10 intensity')
+    span = mean.iloc[0] - mean.iloc[-1] if len(mean) else 0
+    ax.set_title(f'Rank abundance: {len(mean)} proteins, {span:.1f} orders of magnitude',
+                 fontsize=11)
+    _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_sample_corr(mat, conditions=None, title='Sample correlation'):
+    """Pearson correlation between samples (pairwise-complete), clustered."""
+    from scipy.cluster.hierarchy import linkage, leaves_list
+    from scipy.spatial.distance import squareform
+    corr = mat.T.corr(min_periods=10)
+    corr = corr.fillna(corr.stack().min() if corr.notna().any().any() else 0)
+    d = (1 - corr).clip(lower=0).to_numpy()
+    np.fill_diagonal(d, 0)
+    order = leaves_list(linkage(squareform(d, checks=False), 'average')) if len(d) > 2 \
+        else np.arange(len(d))
+    c = corr.iloc[order, order]
+    n = len(c)
+    fig, ax = plt.subplots(figsize=(max(5, 0.22 * n + 3), max(4.5, 0.22 * n + 2)))
+    im = ax.imshow(c.to_numpy(), cmap='viridis', interpolation='nearest')
+    ax.set_xticks(range(n), [str(x) for x in c.columns], rotation=90, fontsize=6)
+    ax.set_yticks(range(n), [str(x) for x in c.index], fontsize=6)
+    ax.grid(False)
+    if conditions is not None:
+        cols = _cond_colors(conditions.values)
+        cond = pd.Series(conditions).astype(str)
+        for i, s in enumerate(c.columns):
+            ax.add_patch(plt.Rectangle((i - 0.5, -1.6), 1, 0.9, color=cols.get(cond.get(s), '#ccc'),
+                                       clip_on=False))
+        handles = [plt.Line2D([], [], marker='s', ls='', color=v, label=k) for k, v in cols.items()]
+        ax.legend(handles=handles, fontsize=7, frameon=False, bbox_to_anchor=(1.25, 1),
+                  loc='upper left', title='condition', title_fontsize=8)
+    fig.colorbar(im, ax=ax, fraction=0.04, label='Pearson r')
+    ax.set_title(title, fontsize=11, pad=14)
+    fig.tight_layout()
+    return fig
+
+
+def plot_pval_hist(tables, col='P.value.cond'):
+    """P-value histogram per comparison (flat, with a peak near 0, when calibrated)."""
+    tables = {k: v for k, v in tables.items() if col in v}
+    if not tables:
+        raise ValueError('no comparison has p-values')
+    fig, axes = _grid(len(tables), 4.2, 3.2)
+    for ax, (k, df) in zip(axes, tables.items()):
+        ax.hist(df[col].dropna(), bins=40, range=(0, 1), color='#4878CF', edgecolor='white')
+        ax.set_title(k, fontsize=9)
+        ax.set_xlabel('p-value')
+        _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_ma(tables, mean_abund, adj_p=0.05):
+    """log2 fold change against mean log2 abundance, significant proteins in colour."""
+    fig, axes = _grid(len(tables), 4.6, 3.8)
+    a = mean_abund / np.log(2)
+    for ax, (k, df) in zip(axes, tables.items()):
+        x = a.reindex(df.index)
+        y = df['Coef.cond'] / np.log(2)
+        sig = (df.get('adj.P.Val.cond', pd.Series(1, index=df.index)) < adj_p).to_numpy()
+        up, dn = sig & (y > 0).to_numpy(), sig & (y < 0).to_numpy()
+        ax.scatter(x[~sig], y[~sig], s=3, color='#BBBBBB', rasterized=True)
+        ax.scatter(x[up], y[up], s=4, color='#D65F5F', label=f'up {up.sum()}')
+        ax.scatter(x[dn], y[dn], s=4, color='#4878CF', label=f'down {dn.sum()}')
+        ax.axhline(0, color='black', lw=0.6)
+        ax.set_title(k, fontsize=9)
+        ax.set_xlabel('mean log2 abundance')
+        ax.set_ylabel('log2 FC')
+        ax.legend(fontsize=7, frameon=False, markerscale=2)
+        _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_se_trend(tables, mean_abund):
+    """Standard error of each comparison against mean abundance, with the
+    binned median (the mean-variance trend the moderated test relies on)."""
+    tables = {k: v for k, v in tables.items() if 'SE.cond' in v}
+    if not tables:
+        raise ValueError('no comparison has standard errors')
+    fig, axes = _grid(len(tables), 4.4, 3.6)
+    a = mean_abund / np.log(2)
+    for ax, (k, df) in zip(axes, tables.items()):
+        x = a.reindex(df.index).to_numpy()
+        y = (df['SE.cond'] / np.log(2)).to_numpy()
+        ok = np.isfinite(x) & np.isfinite(y)
+        ax.scatter(x[ok], y[ok], s=3, color='#999999', rasterized=True)
+        if ok.sum() > 20:
+            bins = np.quantile(x[ok], np.linspace(0, 1, 21))
+            idx = np.clip(np.digitize(x[ok], bins[1:-1]), 0, 19)
+            med = [np.median(y[ok][idx == i]) if (idx == i).any() else np.nan for i in range(20)]
+            ax.plot((bins[1:] + bins[:-1]) / 2, med, color='#D65F5F', lw=1.6)
+        ax.set_title(k, fontsize=9)
+        ax.set_xlabel('mean log2 abundance')
+        ax.set_ylabel('SE of log2 FC')
+        _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_de_overlap(tables, adj_p=0.05, max_sets=10, max_bars=25):
+    """UpSet-style overlap of significant proteins between comparisons."""
+    sets = {k: set(df.index[df.get('adj.P.Val.cond', pd.Series(1, index=df.index)) < adj_p])
+            for k, df in tables.items()}
+    sets = dict(list(sets.items())[:max_sets])
+    names = list(sets)
+    if not names:
+        raise ValueError('no comparisons')
+    allp = set().union(*sets.values())
+    combo = pd.Series({p: tuple(p in sets[n] for n in names) for p in allp}, dtype=object)
+    counts = combo.value_counts().head(max_bars) if len(combo) else pd.Series(dtype=int)
+    if counts.empty:
+        fig, ax = plt.subplots(figsize=(6, 2.2))
+        ax.axis('off')
+        ax.text(0.5, 0.5, f'No protein is significant (adj. p < {adj_p}) in any of the '
+                f'{len(names)} comparisons', ha='center', va='center', fontsize=10, wrap=True)
+        return fig
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(max(6, 0.4 * len(counts) + 3),
+                                                  2.8 + 0.3 * len(names)),
+                                   gridspec_kw={'height_ratios': [3, max(1, 0.25 * len(names))]},
+                                   sharex=True)
+    x = np.arange(len(counts))
+    ax1.bar(x, counts.to_numpy(), color='#4878CF')
+    for xi, v in zip(x, counts.to_numpy()):
+        ax1.annotate(str(v), (xi, v), ha='center', fontsize=7, xytext=(0, 2),
+                     textcoords='offset points')
+    ax1.set_ylabel('proteins')
+    ax1.set_title(f'Significant proteins (adj. p < {adj_p}) shared between comparisons',
+                  fontsize=11)
+    _tidy(ax1)
+    for xi, c in zip(x, counts.index):
+        on = [i for i, f in enumerate(c) if f]
+        ax2.scatter([xi] * len(names), range(len(names)), color='#DDDDDD', s=30)
+        ax2.scatter([xi] * len(on), on, color='black', s=30)
+        if len(on) > 1:
+            ax2.plot([xi, xi], [min(on), max(on)], color='black', lw=1.2)
+    ax2.set_yticks(range(len(names)), [f'{n} ({len(sets[n])})' for n in names], fontsize=7)
+    ax2.set_xticks([])
+    ax2.invert_yaxis()
+    for s in ax2.spines.values():
+        s.set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
+def plot_de_heatmap(mat, conditions, proteins, title='Top DE proteins', labels=None):
+    """Z-scored abundance of *proteins* (rows, clustered) across samples
+    (columns, grouped by condition)."""
+    from scipy.cluster.hierarchy import linkage, leaves_list
+    m = mat.reindex(columns=[p for p in proteins if p in mat.columns]).T
+    if m.shape[0] < 2:
+        raise ValueError('fewer than 2 proteins to show')
+    z = m.sub(m.mean(axis=1), axis=0).div(m.std(axis=1).replace(0, np.nan), axis=0).fillna(0)
+    rows = leaves_list(linkage(z.to_numpy(), 'average', metric='correlation')) \
+        if z.shape[0] > 2 else np.arange(z.shape[0])
+    cond = pd.Series(conditions).reindex(z.columns).astype(str)
+    cols = cond.sort_values(kind='stable').index
+    z = z.iloc[rows][cols]
+    fig, ax = plt.subplots(figsize=(max(6, 0.2 * z.shape[1] + 3), max(4, 0.16 * z.shape[0] + 2)))
+    ax.grid(False)
+    im = ax.imshow(z.to_numpy(), aspect='auto', cmap='RdBu_r', vmin=-2.5, vmax=2.5,
+                   interpolation='nearest')
+    ylab = [str((labels or {}).get(p, p))[:30] for p in z.index]
+    ax.set_yticks(range(z.shape[0]), ylab, fontsize=6 if z.shape[0] > 40 else 7)
+    ax.set_xticks(range(z.shape[1]), [str(c) for c in z.columns], rotation=90, fontsize=6)
+    cc = _cond_colors(cond.values)
+    for i, s in enumerate(z.columns):
+        ax.add_patch(plt.Rectangle((i - 0.5, -1.6), 1, 0.9, color=cc[cond[s]], clip_on=False))
+    handles = [plt.Line2D([], [], marker='s', ls='', color=v, label=k) for k, v in cc.items()]
+    ax.legend(handles=handles, fontsize=7, frameon=False, bbox_to_anchor=(1.18, 1),
+              loc='upper left')
+    fig.colorbar(im, ax=ax, fraction=0.03, label='z-score')
+    ax.set_title(title, fontsize=11, pad=14)
+    fig.tight_layout()
+    return fig
+
+
+def _ratio(x):
+    try:
+        a, b = str(x).split('/')
+        return float(a) / float(b)
+    except (ValueError, ZeroDivisionError):
+        return np.nan
+
+
+def plot_enrich_dot(tables, top_n=15):
+    """Dot plot per enrichment list: the top terms by adjusted p; x = gene
+    ratio (ORA) or NES (GSEA), size = genes, colour = -log10 adjusted p."""
+    tables = {k: v for k, v in tables.items() if v is not None and len(v)}
+    if not tables:
+        raise ValueError('no enriched terms to show')
+    fig, axes = _grid(len(tables), 6.4, max(3, 0.28 * top_n + 1.2), ncol=2)
+    for ax, (k, df) in zip(axes, tables.items()):
+        padj = 'p.adjust' if 'p.adjust' in df else next((c for c in df if 'adj' in c.lower()), None)
+        d = df.sort_values(padj).head(top_n) if padj else df.head(top_n)
+        desc = d.get('Description', d.iloc[:, 0]).astype(str).str.slice(0, 50)
+        if 'NES' in d:
+            x, xl = d['NES'].astype(float), 'NES'
+        elif 'GeneRatio' in d:
+            x, xl = d['GeneRatio'].map(_ratio), 'gene ratio'
+        else:
+            x, xl = pd.Series(np.arange(len(d)), index=d.index), ''
+        size = d.get('Count', d.get('setSize', pd.Series(10, index=d.index))).astype(float)
+        col = -np.log10(d[padj].astype(float).clip(lower=1e-300)) if padj else 1
+        y = np.arange(len(d))[::-1]
+        sc_ = ax.scatter(x, y, s=20 + 120 * size / max(size.max(), 1), c=col, cmap='viridis')
+        ax.set_yticks(y, desc, fontsize=7)
+        ax.set_xlabel(xl)
+        ax.set_title(k, fontsize=9)
+        fig.colorbar(sc_, ax=ax, fraction=0.04, label='-log10 adj. p')
+        _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_norm_compare(before, after, conditions=None, method=''):
+    """Per-sample intensity densities and boxes, before and after normalisation
+    (log2 precursor intensities; samples as columns)."""
+    fig, axes = plt.subplots(2, 2, figsize=(13, 8), gridspec_kw={'height_ratios': [1, 1.2]})
+    cc = _cond_colors(pd.Series(conditions).reindex(before.columns).astype(str).values) \
+        if conditions is not None else {}
+    cond = pd.Series(conditions).reindex(before.columns).astype(str) if conditions is not None \
+        else pd.Series('', index=before.columns)
+    for j, (m, name) in enumerate(((before, 'before'), (after, f'after ({method})'))):
+        ax = axes[0, j]
+        vals = m.to_numpy(float)
+        lo, hi = np.nanpercentile(vals, [0.5, 99.5])
+        grid = np.linspace(lo, hi, 200)
+        for s in m.columns:
+            v = m[s].dropna().to_numpy()
+            if len(v) < 10:
+                continue
+            h, e = np.histogram(v, bins=grid, density=True)
+            ax.plot((e[1:] + e[:-1]) / 2, h, lw=0.8, alpha=0.7, color=cc.get(cond[s], '#4878CF'))
+        ax.set_title(f'Intensity density, {name}', fontsize=10)
+        ax.set_xlabel('log2 intensity')
+        _tidy(ax)
+        ax = axes[1, j]
+        ax.boxplot([m[s].dropna().to_numpy() for s in m.columns], showfliers=False,
+                   widths=0.6, medianprops=dict(color='black'))
+        ax.set_xticks(range(1, m.shape[1] + 1), [str(s) for s in m.columns], rotation=90,
+                      fontsize=6)
+        ax.set_ylabel('log2 intensity')
+        _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_outliers(stats, mad):
+    """Robust z-scores of the outlier criteria per sample, with the cutoff."""
+    cols = [c for c in ('corr_z', 'pca_z') if c in stats]
+    fig, axes = plt.subplots(1, len(cols), figsize=(max(6, 0.2 * len(stats) + 2) * len(cols) / 1.4,
+                                                    4.2), squeeze=False)
+    for ax, c in zip(axes.ravel(), cols):
+        s = stats[c]
+        flag = stats['outlier'].astype(bool)
+        ax.bar(range(len(s)), s.to_numpy(float), color=np.where(flag, '#D65F5F', '#4878CF'))
+        cut = -mad if c == 'corr_z' else mad
+        ax.axhline(cut, color='black', ls=':', lw=1.2, label=f'cut {cut:+g}')
+        ax.set_xticks(range(len(s)), [str(x) for x in s.index], rotation=90, fontsize=6)
+        ax.set_ylabel('robust z')
+        ax.set_title({'corr_z': 'Median correlation with other samples',
+                      'pca_z': 'Distance from the centre in PCA space'}[c], fontsize=10)
+        ax.legend(fontsize=8, frameon=False)
+        _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_cluster_profiles(z, clusters, conditions):
+    """One panel per cluster: z-scored condition-mean profiles of its
+    proteins (grey) and the cluster mean (colour)."""
+    ks = sorted(pd.unique(clusters))
+    fig, axes = _grid(len(ks), 4.0, 3.2, ncol=4)
+    x = np.arange(len(conditions))
+    for ax, k in zip(axes, ks):
+        sub = z.loc[clusters[clusters == k].index, conditions]
+        for _, r in sub.iterrows():
+            ax.plot(x, r.to_numpy(), color='#BBBBBB', lw=0.5, alpha=0.5)
+        ax.plot(x, sub.mean().to_numpy(), color=_PAL[(int(k) - 1) % len(_PAL)], lw=2.2)
+        ax.set_title(f'cluster {k} ({len(sub)} proteins)', fontsize=9)
+        ax.set_xticks(x, conditions, rotation=45 if len(conditions) > 3 else 0, fontsize=7,
+                      ha='right' if len(conditions) > 3 else 'center')
+        ax.axhline(0, color='black', lw=0.5)
+        _tidy(ax)
+    fig.tight_layout()
+    return fig

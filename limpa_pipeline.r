@@ -66,9 +66,16 @@ LN2 <- log(2)
 # ---------------------------------------------------------------------
 # Quantification (once)
 # ---------------------------------------------------------------------
+is_matrix <- grepl("\\.csv$", report_path)
 if (grepl("\\.rds$", report_path)) {
     y.protein <- readRDS(report_path)
     cat("limpa quantification read from", report_path, "\n")
+} else if (is_matrix) {
+    # An already complete protein matrix (proteins x runs, natural log), e.g.
+    # PG.MaxLFQ with imputation: fitted with limma (no limpa precision weights).
+    m <- as.matrix(read.csv(report_path, row.names = 1, check.names = FALSE)) / LN2
+    y.protein <- new("EList", list(E = m))
+    cat("protein matrix read from", report_path, ":", nrow(m), "x", ncol(m), "\n")
 } else {
     y.prec <- readDIANN(report_path,
                         qty.column = "Precursor.Normalised",
@@ -142,7 +149,34 @@ for (i in seq_len(nrow(manifest))) {
     block_csv     <- opt_path("block_csv")
     contrasts_csv <- opt_path("contrasts_csv")
 
-    if (is.na(block_csv)) {
+    opt_val <- function(col, default) {
+        if (!(col %in% colnames(manifest))) return(default)
+        v <- manifest[[col]][i]
+        if (is.na(v) || !nzchar(as.character(v))) default else v
+    }
+    treat_lfc <- as.numeric(opt_val("treat_lfc", 0))
+    p_adjust  <- as.character(opt_val("p_adjust", "BH"))
+    moderate <- function(f) if (treat_lfc > 0) treat(f, lfc = treat_lfc) else eBayes(f)
+    top <- function(f, coef) {
+        if (treat_lfc > 0) topTreat(f, coef = coef, number = Inf, sort.by = "none",
+                                    adjust.method = p_adjust)
+        else topTable(f, coef = coef, number = Inf, sort.by = "none", adjust.method = p_adjust)
+    }
+    if (treat_lfc > 0) cat(sprintf("  treat: |log2 FC| > %g\n", treat_lfc))
+
+    if (is_matrix) {
+        if (is.na(block_csv)) {
+            fit0 <- lmFit(y.protein, design)
+        } else {
+            block_df <- read.csv(block_csv, row.names = 1, check.names = FALSE,
+                                 stringsAsFactors = FALSE)
+            block <- block_df[match(run_names, rownames(block_df)), 1]
+            corfit <- duplicateCorrelation(y.protein, design, block = block)
+            fit0 <- lmFit(y.protein, design, block = block, correlation = corfit$consensus)
+            cat(sprintf("  blocked on %d groups; consensus correlation = %.3f\n",
+                        length(unique(block)), corfit$consensus))
+        }
+    } else if (is.na(block_csv)) {
         fit0 <- dpcDE(y.protein, design, plot = FALSE)
     } else {
         block_df <- read.csv(block_csv, row.names = 1, check.names = FALSE,
@@ -155,7 +189,7 @@ for (i in seq_len(nrow(manifest))) {
                     length(unique(block)),
                     if (is.null(fit0$correlation)) NA else fit0$correlation))
     }
-    fit <- eBayes(fit0)
+    fit <- moderate(fit0)
 
     out_subdir <- dirname(output_tsv)
     if (nchar(out_subdir) > 0 && out_subdir != ".")
@@ -176,7 +210,7 @@ for (i in seq_len(nrow(manifest))) {
             warning(sprintf("condition '%s' not found in design columns; skipping", cond))
             next
         }
-        tt <- topTable(fit, coef = coef_idx, number = Inf, sort.by = "none")
+        tt <- top(fit, coef_idx)
         res[[paste0("adj.P.Val.", cond)]] <- tt[rownames(res), "adj.P.Val"]
         se <- sqrt(fit$s2.post) * fit$stdev.unscaled[, coef_idx]
         names(se) <- rownames(fit)
@@ -188,11 +222,11 @@ for (i in seq_len(nrow(manifest))) {
         if (anyNA(cm))
             stop(sprintf("contrasts_csv '%s' rows must match the design columns", contrasts_csv))
         rownames(cm) <- colnames(design)
-        cfit <- eBayes(contrasts.fit(fit0, cm))
+        cfit <- moderate(contrasts.fit(fit0, cm))
         cse  <- sqrt(cfit$s2.post) * cfit$stdev.unscaled
         for (j in seq_len(ncol(cm))) {
             cn <- colnames(cm)[j]
-            tt <- topTable(cfit, coef = j, number = Inf, sort.by = "none")
+            tt <- top(cfit, j)
             res[[paste0("Coef.", cn)]]      <- (cfit$coefficients[, j] * LN2)[rownames(res)]
             res[[paste0("t.", cn)]]         <- cfit$t[rownames(res), j]
             res[[paste0("P.value.", cn)]]   <- cfit$p.value[rownames(res), j]
