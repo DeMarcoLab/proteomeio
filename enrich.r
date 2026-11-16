@@ -1,0 +1,133 @@
+#!/usr/bin/env Rscript
+# enrich.r: over-representation (ORA) or GSEA with clusterProfiler, against
+# GO, KEGG or Reactome.
+#
+#   Rscript enrich.r <mode> <database> <input_csv> <out_prefix> <orgdb> <ont>
+#                    <p_adjust_method> <qvalue_cutoff> <universe_csv> <simplify>
+#                    <kegg_org> <reactome_org>
+#
+# mode       : ora | gsea
+# input_csv  : ora: columns gene,direction (up/down); gsea: columns gene,score
+# out_prefix : ora writes <out_prefix>_up.csv and _down.csv; gsea <out_prefix>_gsea.csv
+# universe   : csv with column gene (ORA background), or "" for none
+# simplify   : 1 to merge redundant GO terms (clusterProfiler::simplify)
+#
+# Protein identifiers (UniProt accessions, possibly ";"-separated groups) are
+# mapped with the OrgDb: to SYMBOL for GO, to ENTREZID for KEGG / Reactome.
+
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) < 12) stop("enrich.r: expected 12 arguments (see the header)")
+mode <- args[[1]]; db <- args[[2]]; input_csv <- args[[3]]; out_prefix <- args[[4]]
+orgdb_pkg <- args[[5]]; ont <- args[[6]]; padj <- args[[7]]
+qcut <- as.numeric(args[[8]]); universe_csv <- args[[9]]; do_simplify <- args[[10]] == "1"
+kegg_org <- args[[11]]; reactome_org <- args[[12]]
+
+need <- function(pkg) {
+    if (!requireNamespace(pkg, quietly = TRUE))
+        stop(sprintf("R package '%s' is not installed (BiocManager::install('%s'))", pkg, pkg))
+}
+need("clusterProfiler"); need("AnnotationDbi"); need(orgdb_pkg)
+if (db == "Reactome") need("ReactomePA")
+suppressPackageStartupMessages({
+    library(clusterProfiler)
+    library(AnnotationDbi)
+    library(orgdb_pkg, character.only = TRUE)
+})
+orgdb <- get(orgdb_pkg)
+to_type <- if (db == "GO") "SYMBOL" else "ENTREZID"
+
+first_token <- function(x) {
+    x <- sub("[,;|].*$", "", as.character(x))
+    x <- sub("^(sp|tr)\\|", "", x)
+    x <- sub("-\\d+$", "", x)
+    trimws(sub("\\.\\d+$", "", x))
+}
+is_uniprot <- function(x) grepl("^[A-Z][0-9][A-Z0-9]{3}[0-9]$|^A0A[0-9A-Z]{7,}$", x)
+
+# id -> mapped id (first match); identifiers that are not UniProt accessions
+# are taken as gene symbols.
+map_ids <- function(ids) {
+    tok <- first_token(ids)
+    out <- rep(NA_character_, length(tok))
+    up <- is_uniprot(tok)
+    if (any(up)) {
+        m <- suppressMessages(AnnotationDbi::select(orgdb, keys = unique(tok[up]),
+                                                    columns = to_type, keytype = "UNIPROT"))
+        m <- m[!is.na(m[[to_type]]) & !duplicated(m$UNIPROT), ]
+        out[up] <- m[[to_type]][match(tok[up], m$UNIPROT)]
+    }
+    if (any(!up)) {
+        if (to_type == "SYMBOL") out[!up] <- tok[!up]
+        else {
+            m <- suppressMessages(AnnotationDbi::select(orgdb, keys = unique(tok[!up]),
+                                                        columns = "ENTREZID", keytype = "SYMBOL"))
+            m <- m[!is.na(m$ENTREZID) & !duplicated(m$SYMBOL), ]
+            out[!up] <- m$ENTREZID[match(tok[!up], m$SYMBOL)]
+        }
+    }
+    out
+}
+
+as_df <- function(res) {
+    if (is.null(res)) return(data.frame())
+    if (do_simplify && db == "GO" && ont != "ALL") {
+        res <- tryCatch(clusterProfiler::simplify(res), error = function(e) {
+            message("simplify skipped: ", conditionMessage(e)); res })
+    }
+    if (db != "GO") res <- tryCatch(setReadable(res, OrgDb = orgdb, keyType = "ENTREZID"),
+                                    error = function(e) res)
+    out <- as.data.frame(res)
+    if (is.null(out)) data.frame() else out
+}
+
+in_df <- read.csv(input_csv, stringsAsFactors = FALSE)
+in_df$mapped <- map_ids(in_df$gene)
+cat(sprintf("mapped %d / %d identifiers to %s\n", sum(!is.na(in_df$mapped)), nrow(in_df), to_type))
+
+if (mode == "ora") {
+    universe <- NULL
+    if (nzchar(universe_csv) && file.exists(universe_csv)) {
+        u <- read.csv(universe_csv, stringsAsFactors = FALSE)
+        universe <- unique(na.omit(map_ids(u[[1]])))
+        if (length(universe) == 0) universe <- NULL
+    }
+    run <- function(genes) {
+        genes <- unique(na.omit(genes))
+        if (length(genes) == 0) return(data.frame())
+        res <- switch(db,
+            GO = enrichGO(genes, OrgDb = orgdb, keyType = "SYMBOL", ont = ont,
+                          universe = universe, pvalueCutoff = 1, pAdjustMethod = padj,
+                          qvalueCutoff = 1),
+            KEGG = enrichKEGG(genes, organism = kegg_org, keyType = "ncbi-geneid",
+                              universe = universe, pvalueCutoff = 1, pAdjustMethod = padj,
+                              qvalueCutoff = 1),
+            Reactome = ReactomePA::enrichPathway(genes, organism = reactome_org,
+                                                 universe = universe, pvalueCutoff = 1,
+                                                 pAdjustMethod = padj, qvalueCutoff = 1))
+        out <- as_df(res)
+        if (nrow(out)) out <- out[out$p.adjust < qcut, , drop = FALSE]
+        out
+    }
+    for (side in c("up", "down")) {
+        out <- run(in_df$mapped[tolower(in_df$direction) == side])
+        write.csv(out, paste0(out_prefix, "_", side, ".csv"), row.names = FALSE)
+        cat(sprintf("%s: %d terms at adj. p < %g\n", side, nrow(out), qcut))
+    }
+} else {
+    d <- in_df[!is.na(in_df$mapped) & is.finite(in_df$score), ]
+    d <- d[order(-abs(d$score)), ]
+    d <- d[!duplicated(d$mapped), ]
+    gl <- sort(setNames(d$score, d$mapped), decreasing = TRUE)
+    set.seed(1)
+    res <- switch(db,
+        GO = gseGO(gl, OrgDb = orgdb, keyType = "SYMBOL", ont = ont, pvalueCutoff = 1,
+                   pAdjustMethod = padj, verbose = FALSE),
+        KEGG = gseKEGG(gl, organism = kegg_org, keyType = "ncbi-geneid", pvalueCutoff = 1,
+                       pAdjustMethod = padj, verbose = FALSE),
+        Reactome = ReactomePA::gsePathway(gl, organism = reactome_org, pvalueCutoff = 1,
+                                          pAdjustMethod = padj, verbose = FALSE))
+    out <- as_df(res)
+    if (nrow(out)) out <- out[out$p.adjust < qcut, , drop = FALSE]
+    write.csv(out, paste0(out_prefix, "_gsea.csv"), row.names = FALSE)
+    cat(sprintf("GSEA: %d ranked genes, %d sets at adj. p < %g\n", length(gl), nrow(out), qcut))
+}
