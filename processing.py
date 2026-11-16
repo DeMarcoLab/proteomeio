@@ -2619,8 +2619,9 @@ def outlier_stats(mat, groups=None, n_pcs=3):
         idx = groups.index[groups == g]
         if len(idx) < 3:
             continue
-        c = corr.loc[idx, idx].copy()
-        np.fill_diagonal(c.values, np.nan)
+        # Mask the diagonal without writing into .values (read-only under pandas
+        # copy-on-write).
+        c = corr.loc[idx, idx].mask(np.eye(len(idx), dtype=bool))
         mc[idx] = c.median(axis=1)
         # Replicates often agree to the third decimal; a floor on the scale keeps
         # tiny differences in correlation from looking like outliers.

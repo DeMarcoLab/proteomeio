@@ -982,7 +982,7 @@ def plot_sample_corr(mat, conditions=None, title='Sample correlation'):
     from scipy.spatial.distance import squareform
     corr = mat.T.corr(min_periods=10)
     corr = corr.fillna(corr.stack().min() if corr.notna().any().any() else 0)
-    d = (1 - corr).clip(lower=0).to_numpy()
+    d = (1 - corr).clip(lower=0).to_numpy(copy=True)
     np.fill_diagonal(d, 0)
     order = leaves_list(linkage(squareform(d, checks=False), 'average')) if len(d) > 2 \
         else np.arange(len(d))
