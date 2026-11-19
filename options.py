@@ -71,7 +71,8 @@ NODE_ID = re.compile(r'[a-z0-9_]{1,32}')
 # Field types: bool, int, float, text, list (of words), lines (one entry per
 # line), enum, multi (subset of choices), path (an input file: its size/mtime
 # enter the node key), condition (a condition label), samples (the per-run
-# table), mapping (dict; API only). "optional": blank allowed (None). "when":
+# table), rna_samples (the RNA table's per-sample table), mapping (dict; API
+# only). "optional": blank allowed (None). "when":
 # {key: value or [values]} shows the field only then (it is still a
 # parameter). "advanced": folded away in the UI. "hidden": not shown in the UI.
 #
@@ -80,7 +81,8 @@ NODE_ID = re.compile(r'[a-z0-9_]{1,32}')
 # "skip": "required" (can't be skipped), "identity" (skipping passes the data
 # through unchanged), "off" (skipping just leaves its results out). "multiplex":
 # applies to multiplexed (SILAC / plexDIA) reports only. "stream": channels:
-# only on the per-channel stream. "short": the one-line node description
+# only on the per-channel stream. "follow": steps the UI chains below this one
+# (with their default plots) when it is added. "short": the one-line node description
 # ({key} = the parameter's value). "code": bump when the computation changes
 # so outputs written by older code are recognised as stale. Plot steps:
 # "icon" (a few characters) and "attach" (default parent steps in templates).
@@ -408,12 +410,78 @@ STEPS = [
          {'key': 'conditions', 'label': 'Condition order', 'type': 'list', 'default': [],
           'placeholder': 'alphabetical', 'advanced': True},
      ]},
-    {'id': 'rna_corr', 'title': 'RNA-protein correlation', 'kind': 'data', 'code': 1,
-     'needs': ['quant', 'matrix?', 'features?'], 'provides': [], 'skip': 'off',
-     'short': '{rna_path}',
+    # -- RNA ---------------------------------------------------------------------------------
+    {'id': 'rna_load', 'title': 'RNA table', 'kind': 'data', 'code': 1,
+     'needs': ['quant', 'qcmat'], 'provides': ['rna'], 'skip': 'off',
+     'short': '{rna_path}: {rna_samples}', 'follow': ['rna_corr', 'rna_de'],
+     'desc': 'An RNA-seq table (genes x samples) to compare with the proteins. Its samples '
+             'table says which samples are used, their conditions (RNA differential '
+             'expression and condition-level comparisons) and, where RNA and protein were '
+             'measured on the same sample, the protein run (sample-level comparisons). Add '
+             'it at the end of a branch (below Enrichment) so that the RNA steps can use the '
+             'protein DE and enrichment.',
      'fields': [
-         {'key': 'rna_path', 'label': 'RNA table (genes x samples CSV)', 'type': 'path',
-          'default': ''},
+         {'key': 'rna_path', 'label': 'RNA table (genes x samples, CSV / TSV)', 'type': 'path',
+          'default': '',
+          'help': 'One row per gene. Rows are named by a gene-symbol column (gene_name, '
+                  'symbol, ...) or the first column; every other numeric column is a sample.'},
+         {'key': 'rna_values', 'label': 'Values', 'type': 'enum', 'default': 'counts',
+          'choices': ['counts', 'linear', 'log'],
+          'labels': {'counts': 'Read counts (voom, log2 CPM)',
+                     'linear': 'TPM / FPKM (log2(x + 1), limma-trend)',
+                     'log': 'Already log-scale (limma-trend)'}},
+         {'key': 'min_counts', 'label': 'Keep genes with at least N counts', 'type': 'int',
+          'default': 10, 'when': {'rna_values': 'counts'}},
+         {'key': 'min_samples', 'label': '... in at least this many samples', 'type': 'int',
+          'default': 3, 'when': {'rna_values': 'counts'}},
+         {'key': 'gene_column', 'label': 'Gene-symbol column', 'type': 'text', 'default': '',
+          'advanced': True, 'placeholder': 'auto',
+          'help': 'Blank: gene_name, gene_symbol, symbol, ... if present, else the first '
+                  'column. Symbols are matched to the proteins\' genes ignoring case.'},
+         {'key': 'rna_samples', 'label': 'RNA samples', 'type': 'rna_samples', 'default': None,
+          'optional': True, 'placeholder': 'every sample column, matched to runs by name',
+          'help': 'One row per sample column: include, condition, matched protein run.'},
+     ]},
+    {'id': 'rna_corr', 'title': 'RNA-protein comparison', 'kind': 'data', 'code': 2,
+     'needs': ['rna', 'quant', 'qcmat', 'matrix?', 'features?'], 'provides': [],
+     'skip': 'off', 'short': '{method}, {n_pcs} PCs',
+     'desc': 'Gene by gene, on genes in both tables (per gene the most abundant protein '
+             'group): mean abundance across all samples; each shared condition\'s fold '
+             'change against the mean of the other shared conditions; how the leading '
+             'principal components of each line up, by their gene loadings; and, for '
+             'samples matched to a protein run, per-gene correlation across samples and '
+             'whether each RNA sample is most like its own protein sample.',
+     'fields': [
+         {'key': 'method', 'label': 'Correlation', 'type': 'enum', 'default': 'spearman',
+          'choices': ['spearman', 'pearson'],
+          'labels': {'spearman': 'Spearman (ranks)', 'pearson': 'Pearson'}},
+         {'key': 'n_pcs', 'label': 'Principal components compared', 'type': 'int',
+          'default': 5},
+         {'key': 'pca_genes', 'label': 'Genes for PCs and sample matching', 'type': 'int',
+          'default': 2000, 'advanced': True,
+          'help': 'The most variable in both (mean variance rank). 0: every shared gene.'},
+         {'key': 'rna_path', 'type': 'path', 'default': '', 'optional': True, 'hidden': True},
+     ]},
+    {'id': 'rna_de', 'title': 'RNA differential expression', 'kind': 'data', 'code': 1,
+     'needs': ['rna', 'de?', 'enrich?'], 'provides': ['rna_de'], 'skip': 'off',
+     'short': '{dea_scheme}',
+     'desc': 'limma on the RNA conditions (voom for counts, limma-trend for log values), '
+             'with the comparisons of the protein differential abundance above, so the two '
+             'can be compared. With an Enrichment step above, the same enrichment (database, '
+             'thresholds) on the RNA genes against the tested RNA genes.',
+     'fields': [
+         {'key': 'dea_scheme', 'label': 'Comparisons', 'type': 'enum', 'default': 'protein',
+          'choices': ['protein', 'pairwise', 'reference', 'vs-mean'],
+          'labels': {'protein': 'As the protein differential abundance',
+                     'pairwise': 'All pairs', 'reference': 'Each vs a reference',
+                     'vs-mean': 'Each vs mean of the others'},
+          'help': 'Protein comparisons using a condition the RNA lacks are left out.'},
+         {'key': 'reference_condition', 'label': 'Reference condition (RNA)', 'type': 'text',
+          'default': '', 'when': {'dea_scheme': 'reference'}},
+         {'key': 'enrich', 'label': 'Enrichment as the Enrichment step above', 'type': 'bool',
+          'default': True},
+         {'key': 'p_adjust', 'label': 'Multiple-testing correction', 'type': 'enum',
+          'default': 'BH', 'choices': ['BH', 'BY', 'holm', 'bonferroni'], 'advanced': True},
      ]},
     # -- turnover (pulsed SILAC) ---------------------------------------------------------------
     {'id': 'turnover_fit', 'title': 'Turnover fits', 'kind': 'data', 'code': 1,
@@ -523,6 +591,29 @@ PLOTS = [
     {'id': 'plot_enrich_dot', 'title': 'Enrichment dot plot', 'icon': 'Dot',
      'needs': ['enrich'], 'attach': ['enrich'],
      'fields': [{'key': 'top_n', 'label': 'Terms per list', 'type': 'int', 'default': 15}]},
+    {'id': 'plot_rna_de_overlap', 'title': 'DE: protein vs RNA', 'icon': 'PvR',
+     'needs': ['rna_de', 'rna', 'de', 'features?'], 'attach': ['rna_de'],
+     'desc': 'Per comparison, on genes measured in both: DE genes shared (up / down) with '
+             'Fisher\'s test of the overlap, fold changes against each other, and the '
+             'concordance of the top-k lists.',
+     'fields': [
+         {'key': 'criterion', 'label': 'DE genes', 'type': 'enum', 'default': 'adj_p',
+          'choices': ['adj_p', 'top_n'],
+          'labels': {'adj_p': 'Adjusted p below a cutoff', 'top_n': 'Top N by p-value'}},
+         {'key': 'adj_p', 'label': 'adj. p below', 'type': 'float', 'default': 0.05,
+          'when': {'criterion': 'adj_p'}},
+         {'key': 'fc_min', 'label': 'and |log2 FC| at least', 'type': 'float', 'default': 0.0,
+          'when': {'criterion': 'adj_p'}},
+         {'key': 'top_n', 'label': 'Top N', 'type': 'int', 'default': 200,
+          'when': {'criterion': 'top_n'}},
+         {'key': 'method', 'label': 'Fold-change correlation', 'type': 'enum',
+          'default': 'spearman', 'choices': ['spearman', 'pearson']},
+     ]},
+    {'id': 'plot_rna_go_overlap', 'title': 'Enrichment: protein vs RNA', 'icon': 'GvR',
+     'needs': ['rna_de', 'enrich'], 'attach': ['rna_de'],
+     'desc': 'Per comparison and direction: significant terms found for proteins, RNA or '
+             'both, and the terms shared.',
+     'fields': [{'key': 'top_n', 'label': 'Shared terms shown', 'type': 'int', 'default': 25}]},
 ]
 for _p in PLOTS:
     _p.update(kind='plot', code=_p.get('code', 1), provides=[], skip='off')
@@ -700,7 +791,29 @@ def _coerce(f, v, where):
         return {str(k): v[k] for k in sorted(v)}
     if t == 'samples':
         return _coerce_samples(v, where)
+    if t == 'rna_samples':
+        return _coerce_rna_samples(v, where)
     raise ValueError(f'{where}: unknown field type {t!r}')
+
+
+def _coerce_rna_samples(rows, where):
+    """RNA samples table: [{sample, include, condition, run}]; run is the
+    matched protein run ('' for none)."""
+    if not isinstance(rows, list):
+        raise ValueError(f'{where}: expected a list of samples')
+    out, seen = [], set()
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict) or not str(r.get('sample') or '').strip():
+            raise ValueError(f'{where}: row {i + 1} has no sample name')
+        name = str(r['sample']).strip()
+        if name in seen:
+            raise ValueError(f'{where}: sample {name!r} is listed twice')
+        seen.add(name)
+        out.append({'sample': name,
+                    'include': _coerce({'type': 'bool'}, r.get('include', True), where),
+                    'condition': str(r.get('condition') or '').strip(),
+                    'run': str(r.get('run') or '').strip()})
+    return out
 
 
 def _num(v, what):
@@ -782,8 +895,13 @@ def _check_params(step_id, p, where):
             raise ValueError(f'{where}: give a covariates CSV or extra_covariates, not both')
         if p['treat_lfc'] < 0:
             raise ValueError(f'{where}.treat_lfc: must be 0 or more')
-    if step_id == 'rna_corr' and not p['rna_path']:
-        raise ValueError(f'{where}.rna_path: choose the RNA table')
+    if step_id == 'rna_load':
+        if not p['rna_path']:
+            raise ValueError(f'{where}.rna_path: choose the RNA table')
+        if p['rna_samples'] is not None and sum(r['include'] for r in p['rna_samples']) < 2:
+            raise ValueError(f'{where}.rna_samples: include at least 2 samples')
+    if step_id == 'rna_de' and p['dea_scheme'] == 'reference' and not p['reference_condition']:
+        raise ValueError(f'{where}.reference_condition: give the RNA reference condition')
     if step_id == 'turnover_fit' and not (p['turnover_new'] and p['turnover_old']):
         raise ValueError(f'{where}: give both new and pre-existing channels')
     if step_id in ('cluster_profiles',) and p['k'] < 2:
@@ -1264,9 +1382,10 @@ def migrate_v1(cfg, multiplexed=None):
             new['nodes'][nid]['skip'] = True
     if en.get('rna') and rna.get('rna_path'):
         for nid, x in list(new['nodes'].items()):
-            if x['step'] == 'correct':
-                _add(new, _Ids(new['nodes']), 'rna_corr', nid, {'rna_path': rna['rna_path']},
-                     False)
+            if x['step'] == 'cluster_profiles':
+                ids = _Ids(new['nodes'])
+                load = _add(new, ids, 'rna_load', nid, {'rna_path': rna['rna_path']}, False)
+                _add(new, ids, 'rna_corr', load, {}, False)
     # Drop parameters the new steps don't have (coercion would reject them).
     for x in new['nodes'].values():
         keys_ = {f['key'] for f in step(x['step'])['fields']}

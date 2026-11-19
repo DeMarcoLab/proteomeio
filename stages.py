@@ -57,6 +57,8 @@ try:
     )
     from .impute_plots import (plot_truth_vs_imputed, plot_runs_per_protein,
                                plot_missingness_vs_median)
+    from . import rna
+    from .rna import run_limma as run_rna_limma
 except ImportError:
     # Running as a standalone script (python process.py ...)
     import sys as _sys
@@ -87,6 +89,8 @@ except ImportError:
     from proteomeio.impute_plots import (  # type: ignore[no-redef]
         plot_truth_vs_imputed, plot_runs_per_protein, plot_missingness_vs_median,
     )
+    from proteomeio import rna  # type: ignore[no-redef]
+    from proteomeio.rna import run_limma as run_rna_limma  # type: ignore[no-redef]
 
 
 _ORGDB_MAP = {
@@ -1485,8 +1489,8 @@ _REACTOME_ORG = {'hsapiens': 'human', 'mmusculus': 'mouse', 'rnorvegicus': 'rat'
                  'drerio': 'zebrafish', 'dmelanogaster': 'fly', 'celegans': 'celegans'}
 
 
-def _run_enrich_r(ctx, mode, df, prefix, universe=None):
-    p = ctx.params
+def _run_enrich_r(ctx, mode, df, prefix, universe=None, p=None):
+    p = p or ctx.params
     work = ctx.subdir('work')
     inp = os.path.join(work, f'{prefix}_input.csv')
     df.to_csv(inp, index=False)
@@ -1606,11 +1610,301 @@ def step_cluster_profiles(ctx):
                    'sizes': {str(k): int(v) for k, v in clusters.value_counts().sort_index().items()}}
 
 
+# ---------------------------------------------------------------------------
+# Steps: RNA
+# ---------------------------------------------------------------------------
+
+def _protein_conditions(samples):
+    """Condition of each protein sample (RunID) as RNA conditions are matched
+    to it: the biological condition (without the channel) below a split."""
+    s = samples.set_index(samples['RunID'].astype(str))
+    if 'BioCondition' in s and s['BioCondition'].notna().any():
+        return s['BioCondition'].astype(str)
+    return s['Condition'].astype(str)
+
+
+def _rna(ctx):
+    """(log2 genes x samples, RNA samples table, protein -> gene map)."""
+    log = _read_parquet(ctx.inp('rna', 'rna_log.parquet'))
+    st = pd.read_csv(ctx.inp('rna', 'rna_samples.csv'), dtype=str, keep_default_na=False)
+    gmap = pd.read_csv(ctx.inp('rna', 'protein_symbols.csv'), index_col=0, dtype=str)
+    return log, st, gmap
+
+
+def step_rna_load(ctx):
+    p = ctx.params
+    raw, info = rna.read_table(p['rna_path'], p['gene_column'])
+    samples = _samples(ctx)
+    runs = set(samples['Run'].astype(str))
+    rows = p['rna_samples']
+    if rows is None:
+        rows = [{'sample': c, 'include': True, 'condition': '', 'run': c if c in runs else ''}
+                for c in raw.columns]
+    absent = [r['sample'] for r in rows if r['include'] and r['sample'] not in raw.columns]
+    if absent:
+        raise ValueError(f'{len(absent)} sample(s) of the RNA samples table are not numeric '
+                         f'columns of the table: {", ".join(absent[:6])}')
+    use = [r for r in rows if r['include']]
+    log, counts = rna.log_expression(raw[[r['sample'] for r in use]], p['rna_values'],
+                                     p['min_counts'], p['min_samples'])
+    # The protein sample of each RNA sample: by run name (per channel: a
+    # run+channel sample name, or a run with one channel left).
+    by_run = dict(zip(samples['Run'].astype(str), samples['RunID'].astype(str)))
+    by_ms = (samples.groupby(samples['MS.Run'].astype(str))['RunID'].agg(list).to_dict()
+             if 'MS.Run' in samples else {})
+    pcond = _protein_conditions(samples)
+    table, unresolved = [], []
+    for r in use:
+        rid = by_run.get(r['run'], '')
+        if r['run'] and not rid:
+            ids = by_ms.get(r['run'], [])
+            rid = str(ids[0]) if len(ids) == 1 else ''
+            if not rid:
+                unresolved.append(r['run'])
+        table.append({'sample': r['sample'], 'condition': r['condition'], 'run': r['run'],
+                      'RunID': rid, 'protein_condition': pcond.get(rid, '') if rid else ''})
+    st = pd.DataFrame(table)
+    if unresolved:
+        print(f'  Warning: {len(unresolved)} matched run(s) are not among the protein samples '
+              f'here (dropped by a run filter, or misnamed): {", ".join(unresolved[:6])}')
+    quant, _ = _quant(ctx)
+    gmap, source = rna.protein_gene_map(ctx.inp('quant', 'protein_genes.csv'), quant.columns,
+                                        fallback=_map_uniprot_to_symbols)
+    log.index.name = 'gene'
+    log.to_parquet(ctx.path('rna_log.parquet'))
+    if counts is not None:
+        counts.index.name = 'gene'
+        counts.to_parquet(ctx.path('rna_counts.parquet'))
+    ctx.table(st, 'rna_samples.csv', 'RNA samples', index=False,
+              caption='RunID: the matched protein sample; protein_condition: its condition.')
+    ctx.table(gmap, 'protein_symbols.csv', 'Protein groups and their genes',
+              caption=f'Symbols from {source}; key: upper-cased symbol, used to join with RNA.')
+    rconds = sorted({c for c in st['condition'] if c})
+    pconds = sorted(set(pcond) - {'unknown'})
+    shared_c = sorted(set(rconds) & set(pconds))
+    shared_g = len(set(rna.gene_key(log.index)) & set(gmap['key'].dropna()))
+    n_cond = {str(k): int(v) for k, v in
+              st[st['condition'] != ''].groupby('condition').size().items()}
+    cond = st.set_index('sample')['condition']
+    ctx.plot(lambda: rna.plot_rna_pca(log, cond), 'rna_pca.png', 'RNA PCA',
+             caption='log2 expression, the 2000 most variable genes.')
+    print(f'  {log.shape[0]} genes x {log.shape[1]} samples ({p["rna_values"]}; symbols from '
+          f'column {info["symbol_column"]!r}); {shared_g} genes also among the proteins '
+          f'({int(gmap["key"].notna().sum())}/{len(gmap)} protein groups named, {source})')
+    print(f'  RNA conditions: {", ".join(f"{k} ({v})" for k, v in n_cond.items()) or "none"}; '
+          f'shared with the proteins: {", ".join(shared_c) or "none"}; '
+          f'{int((st["RunID"] != "").sum())} sample(s) matched to a protein run')
+    ctx.summary = {'genes': int(log.shape[0]), 'samples': int(log.shape[1]),
+                   'values': p['rna_values'], 'symbol_column': info['symbol_column'],
+                   'conditions': n_cond, 'protein_conditions': pconds,
+                   'shared_conditions': shared_c, 'shared_genes': shared_g,
+                   'matched_samples': int((st['RunID'] != '').sum()),
+                   'unresolved_runs': unresolved, 'protein_symbols': source}
+
+
 def step_rna_corr(ctx):
-    mat, _, _ = _best_matrix(ctx)
-    kept = _kept_proteins(ctx, mat.columns)
-    _rna_protein_correlation(mat[kept.intersection(mat.columns)], ctx.params['rna_path'],
-                             ctx.dir)
+    p = ctx.params
+    m = p['method']
+    log, st, gmap = _rna(ctx)
+    mat, _, label = _best_matrix(ctx)
+    kept = _kept_proteins(ctx, mat.columns).intersection(mat.columns)
+    prot, best = rna.protein_by_gene(mat[kept], gmap)
+    rk = rna.by_key(log)
+    common = prot.columns.intersection(rk.index)
+    print(f'  {len(common)} genes in both ({prot.shape[1]} protein genes, {rk.shape[0]} RNA '
+          f'genes); protein matrix: {label}')
+    if len(common) < 10:
+        raise ValueError(f'only {len(common)} genes in both: are the RNA rows gene symbols, and '
+                         'does the report name genes (Genes column)?')
+    prot, rk = prot[common], rk.loc[common]
+    genes = pd.DataFrame({'protein_group': best.reindex(common)}, index=common)
+    summary = {'genes': int(len(common)), 'matrix': label, 'method': m}
+
+    # Mean abundance across all samples.
+    ab = rna.mean_abundance(prot, rk)
+    genes = genes.join(ab)
+    r, _, n = rna.corr(ab['rna_mean'], ab['protein_mean'], m)
+    summary['abundance'] = {'r': round(r, 3), 'n': n}
+    print(f'  mean abundance: {m} {r:.3f} (n = {n})')
+    ctx.plot(lambda: rna.plot_abundance(ab, m, label), 'rna_abundance.png',
+             'Mean abundance: protein vs RNA',
+             caption='Per gene: mean log2 protein abundance over all protein samples against '
+                     'mean log2 RNA expression over all RNA samples.')
+
+    # Condition fold changes against the mean of the other shared conditions.
+    samples = _samples(ctx)
+    pcond = _protein_conditions(samples).reindex(prot.index)
+    rcond = st.set_index('sample')['condition']
+    shared = sorted((set(rcond[rcond != '']) & set(pcond.dropna())) - {'unknown'})
+    summary['shared_conditions'] = shared
+    if len(shared) >= 2:
+        pm, rm = rna.condition_means(prot, pcond, rk, rcond, shared)
+        pfc, rfc = rna.fc_vs_others(pm), rna.fc_vs_others(rm)
+        stats = {}
+        for c in shared:
+            ra, _, na = rna.corr(rfc[c], pfc[c], m)
+            ch = ((rfc[c].abs() >= 1) | (pfc[c].abs() >= 1)).to_numpy()
+            rc, _, nc = rna.corr(rfc[c][ch], pfc[c][ch], m)
+            stats[c] = {'r_all': ra, 'n_all': na, 'r_changing': rc, 'n_changing': nc}
+        stats = pd.DataFrame(stats).T
+        stats.index.name = 'condition'
+        ctx.table(stats, 'condition_fc_corr.csv', 'Condition fold-change correlation')
+        genes = genes.join(pfc.add_prefix('protein_fc_')).join(rfc.add_prefix('rna_fc_'))
+        ctx.plot(lambda: rna.plot_condition_fc(pfc, rfc, m), 'rna_condition_fc.png',
+                 'Condition fold changes: protein vs RNA',
+                 caption='Each shared condition\'s mean minus the mean of the other shared '
+                         'conditions\' means (log2), per gene.')
+        ctx.plot(lambda: rna.plot_fc_summary(stats, m), 'rna_condition_fc_summary.png',
+                 'Condition fold-change correlation')
+        summary['condition_fc'] = {c: round(float(v), 3) for c, v in stats['r_all'].items()}
+        print('  condition FC: ' + ', '.join(f'{c} {v:.2f}' for c, v in stats['r_all'].items()))
+    else:
+        print(f'  condition fold changes: {len(shared)} condition(s) shared '
+              f'({", ".join(shared) or "none"}); name the RNA conditions as the protein ones '
+              'to compare them')
+
+    # Samples measured for both.
+    pairs = [(s, rid) for s, rid in zip(st['sample'], st['RunID'])
+             if rid and rid in prot.index and s in rk.columns]
+    summary['matched_pairs'] = len(pairs)
+    if len(pairs) >= 3:
+        obs, null = rna.matched_gene_corr(prot, rk, pairs, m)
+        genes['matched_r'] = obs
+        cm = rna.pair_matrix(prot, rk, pairs, p['pca_genes'])
+        ranks = [int(cm.loc[s].rank(ascending=False, method='min')[rid]) for s, rid in pairs]
+        own_best = float(np.mean([x == 1 for x in ranks]))
+        ctx.table(cm, 'sample_pair_corr.csv', 'RNA sample x protein sample correlation')
+        ctx.plot(lambda: rna.plot_matched_genes(obs, null, m), 'rna_matched_genes.png',
+                 'Per-gene correlation across matched samples',
+                 caption='Null: the same genes with the RNA samples shuffled among the pairs.')
+        ctx.plot(lambda: rna.plot_pair_matrix(cm, pairs, rcond.to_dict()),
+                 'rna_sample_pairs.png', 'Sample matching',
+                 caption='Correlation across genes (each gene centred within its modality). '
+                         'A mislabelled pair shows as a box that is not the best in its row.')
+        summary['matched'] = {'median_gene_r': round(float(obs.median()), 3),
+                              'own_best_fraction': round(own_best, 3)}
+        print(f'  {len(pairs)} matched samples: median per-gene {m} {obs.median():.3f}; '
+              f'{own_best:.0%} of RNA samples correlate best with their own protein sample')
+    elif pairs:
+        print(f'  {len(pairs)} matched sample(s): at least 3 are needed for sample-level '
+              'comparisons')
+
+    # Principal components, by their gene loadings.
+    try:
+        res = rna.pc_alignment(prot, rk, p['n_pcs'], p['pca_genes'])
+    except ValueError as exc:
+        print(f'  PC alignment skipped: {exc}')
+    else:
+        ctx.table(res['loadings_corr'], 'pc_loadings_corr.csv', 'PC loading correlation')
+        ctx.plot(lambda: rna.plot_pc_alignment(res), 'rna_pc_alignment.png',
+                 'Principal components: protein vs RNA',
+                 caption='PCA of each modality on the same genes (z-scored within each). Left: '
+                         'correlation of gene loadings (signs are arbitrary). Right: cosines of '
+                         'the principal angles between the two top-k loading subspaces.')
+        summary['pcs'] = {'genes': res['genes'],
+                          'cosines': [round(float(x), 3) for x in res['cosines']],
+                          'null95': [round(float(x), 3) for x in res['cosines_null95']]}
+        print('  PC subspace cosines: ' + ' '.join(f'{x:.2f}' for x in res['cosines'])
+              + ' (shuffled 95%: ' + ' '.join(f'{x:.2f}' for x in res['cosines_null95']) + ')')
+    genes.index.name = 'gene'
+    ctx.table(genes, 'rna_protein_genes.tsv', 'Genes in both',
+              caption='log2 values; protein_fc_* / rna_fc_*: condition vs the other shared '
+                      'conditions; matched_r: correlation across matched samples.')
+    ctx.summary = summary
+
+
+def step_rna_de(ctx):
+    p = ctx.params
+    log, st, _ = _rna(ctx)
+    cond = st.set_index('sample')['condition']
+    cond = cond[cond != '']
+    conds = sorted(cond.unique())
+    if len(conds) < 2:
+        raise ValueError('RNA differential expression needs at least 2 RNA conditions (set '
+                         'them in the RNA table step)')
+    if len(cond) <= len(conds):
+        raise ValueError('one RNA sample per condition: no replicates to estimate variance')
+    dropped = []
+    if p['dea_scheme'] == 'protein':
+        if not ctx.has('de'):
+            raise ValueError('comparisons "as the protein differential abundance": there is no '
+                             'differential-abundance step above; choose a comparison scheme')
+        _, de_params, _ = ctx.provider('de')
+        info = _contrasts(ctx)
+        weights, dropped = rna.protein_contrasts(info, de_params, conds, parse=parse_contrasts)
+        if dropped:
+            print(f'  left out (they use a condition the RNA lacks): {", ".join(dropped)}')
+        if not weights:
+            raise ValueError(f'no protein comparison ({", ".join(info.get("keys") or []) or "none"}) '
+                             f'uses only RNA conditions ({", ".join(conds)}): name the RNA '
+                             'conditions as the protein ones, or choose a comparison scheme')
+    else:
+        weights = rna.scheme_contrasts(p['dea_scheme'], conds, p['reference_condition'])
+    counts_path = ctx.inp('rna', 'rna_counts.parquet')
+    if os.path.exists(counts_path):
+        expr, mode = _read_parquet(counts_path), 'voom'
+    else:
+        expr, mode = log, 'trend'
+    tables = run_rna_limma(expr, cond, weights, mode, p['p_adjust'], ctx.subdir('work'),
+                           rscript=ctx.rscript)
+    n_sig = {}
+    for key, t in tables.items():
+        t.index.name = 'gene'
+        ctx.table(t, f'rna_dea_{key}.tsv', f'RNA DE: {key}',
+                  caption=f'limma ({mode}); log2FC is the log2 fold change.')
+        sig = t['adj.P.Val'] < 0.05
+        n_sig[key] = {'up': int((sig & (t['log2FC'] > 0)).sum()),
+                      'down': int((sig & (t['log2FC'] < 0)).sum())}
+    opt.write_json(ctx.path('rna_contrasts.json'),
+                   {'keys': list(tables), 'weights': weights, 'conditions': conds,
+                    'dropped': dropped, 'mode': mode})
+    ctx.plot(lambda: rna.plot_rna_volcanoes(tables), 'rna_volcano.png', 'RNA volcano plots')
+    print('  ' + ', '.join(f'{k}: {v["up"]} up / {v["down"]} down' for k, v in n_sig.items())
+          + ' (adj. p < 0.05)')
+
+    enrich = {}
+    if p['enrich'] and ctx.has('enrich'):
+        _, ep, _ = ctx.provider('enrich')
+        if ep['analysis'] == 'ora' and ep['go_method'] == 'gprofiler':
+            print('  Note: the protein enrichment used g:Profiler; the RNA runs clusterProfiler '
+                  'with the same database and thresholds')
+        universe = list(log.index)
+        for key, t in tables.items():
+            try:
+                if ep['analysis'] == 'gsea':
+                    score = (t['t'] if ep['rank_by'] == 't' else
+                             np.sign(t['log2FC']) * -np.log10(t['P.Value'].clip(lower=1e-300)))
+                    res = _run_enrich_r(ctx, 'gsea', pd.DataFrame({'gene': t.index,
+                                                                   'score': score.to_numpy()}),
+                                        f'rna_gsea_{key}', p=ep)
+                    if not res.empty:
+                        ctx.table(res, f'rna_gsea_{key}.tsv', f'RNA GSEA: {key}', index=False)
+                    enrich[key] = {'sets': int(len(res))}
+                    continue
+                up, down = rna.ora_lists(t, ep['pval_thresh'], ep['fc_min'], ep['fc_max'])
+                if not len(up) and not len(down):
+                    eu = ed = pd.DataFrame()
+                else:
+                    genes = pd.DataFrame({'gene': list(up) + list(down),
+                                          'direction': ['up'] * len(up) + ['down'] * len(down)})
+                    eu, ed = _run_enrich_r(ctx, 'ora', genes, f'rna_ora_{key}', universe=universe,
+                                           p=ep)
+            except Exception as exc:
+                print(f'  {key} enrichment failed: {exc}')
+                enrich[key] = 'failed'
+                continue
+            for side, df in (('up', eu), ('down', ed)):
+                if not df.empty:
+                    ctx.table(df, f'rna_enrich_{key}_{side}.tsv',
+                              f'RNA {ep["database"]} {side}: {key}', index=False)
+            enrich[key] = {'up': int(len(eu)), 'down': int(len(ed)),
+                           'genes_up': int(len(up)), 'genes_down': int(len(down))}
+            print(f'  {key}: {len(up)} up / {len(down)} down genes -> {len(eu)} / {len(ed)} terms')
+    elif p['enrich']:
+        print('  no Enrichment step above: no RNA enrichment')
+    shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
+    ctx.summary = {'mode': mode, 'comparisons': n_sig, 'dropped': dropped,
+                   'enrichment': enrich or None}
 
 
 def _turnover_inputs(ctx, use_imputed):
@@ -1911,6 +2205,136 @@ def plot_step_enrich_dot(ctx):
         raise ValueError('no enriched terms')
 
 
+def _rna_de_tables(ctx):
+    info = opt.read_json(ctx.inp('rna_de', 'rna_contrasts.json'), {}) or {}
+    return {k: pd.read_csv(ctx.inp('rna_de', f'rna_dea_{k}.tsv'), sep='\t', index_col=0,
+                           dtype={'gene': str})
+            for k in info.get('keys', [])}
+
+
+def plot_step_rna_de_overlap(ctx):
+    p = ctx.params
+    ptabs, rtabs = _plot_de(ctx), _rna_de_tables(ctx)
+    keys = [k for k in ptabs if k in rtabs]
+    if not keys:
+        raise ValueError(f'no comparison in both (protein: {", ".join(ptabs) or "none"}; RNA: '
+                         f'{", ".join(rtabs) or "none"})')
+    gmap = pd.read_csv(ctx.inp('rna', 'protein_symbols.csv'), index_col=0, dtype=str)
+    crit = (f'top {p["top_n"]} by p' if p['criterion'] == 'top_n' else
+            f'adj. p < {p["adj_p"]}' + (f', |log2 FC| ≥ {p["fc_min"]}' if p['fc_min'] else ''))
+    rows, pairs, curves, shared = [], {}, {}, []
+    for k in keys:
+        pt, rt = ptabs[k], rtabs[k]
+        dp = rna.gene_level_de(pt, gmap['key'].reindex(pt.index).to_numpy(),
+                               pt['Coef.cond'] / np.log(2), pt['P.value.cond'],
+                               pt['adj.P.Val.cond'])
+        dr = rna.gene_level_de(rt, rna.gene_key(rt.index), rt['log2FC'], rt['P.Value'],
+                               rt['adj.P.Val'])
+        both = dp.index.intersection(dr.index)
+        dp, dr = dp.loc[both], dr.loc[both]
+        universe = set(both)
+        pu, pdn = rna.select_de(dp, p['criterion'], p['adj_p'], p['fc_min'], p['top_n'])
+        ru, rdn = rna.select_de(dr, p['criterion'], p['adj_p'], p['fc_min'], p['top_n'])
+        for d, a, b in (('up', pu, ru), ('down', pdn, rdn), ('any', pu | pdn, ru | rdn)):
+            rows.append({'comparison': k, 'direction': d, 'genes': len(both),
+                         **rna.overlap_stats(a, b, universe)})
+        sp, sr = pu | pdn, ru | rdn
+        cat = pd.Series('neither', index=both)
+        cat[list(sp - sr)] = 'protein only'
+        cat[list(sr - sp)] = 'RNA only'
+        cat[list(sp & sr)] = 'both'
+        pairs[k] = pd.DataFrame({'protein_log2FC': dp['log2FC'], 'rna_log2FC': dr['log2FC'],
+                                 'category': cat})
+        curves[k] = rna.concordance_curve(dp, dr)
+        for g in sorted(sp & sr):
+            shared.append({'comparison': k, 'gene': g, 'protein_log2FC': dp.at[g, 'log2FC'],
+                           'protein_adj_p': dp.at[g, 'adj'], 'rna_log2FC': dr.at[g, 'log2FC'],
+                           'rna_adj_p': dr.at[g, 'adj'],
+                           'same_direction': bool(np.sign(dp.at[g, 'log2FC'])
+                                                  == np.sign(dr.at[g, 'log2FC']))})
+    summary = pd.DataFrame(rows)
+    ctx.table(summary, 'de_overlap_summary.tsv', 'DE overlap: protein vs RNA', index=False,
+              caption=f'DE genes: {crit}, among genes measured in both. p: one-sided Fisher '
+                      'test of the overlap.')
+    ctx.table(pd.DataFrame(shared, columns=['comparison', 'gene', 'protein_log2FC',
+                                            'protein_adj_p', 'rna_log2FC', 'rna_adj_p',
+                                            'same_direction']),
+              'de_shared_genes.tsv', 'Genes DE in both', index=False)
+    ctx.plot(lambda: rna.plot_de_overlap_summary(summary, crit), 'de_overlap_rna.png',
+             'DE genes: protein vs RNA')
+    ctx.plot(lambda: rna.plot_de_fc_scatter(pairs, p['method']), 'de_fc_rna.png',
+             'DE fold changes: protein vs RNA')
+    ctx.plot(lambda: rna.plot_concordance(curves), 'de_concordance_rna.png',
+             'Concordance at the top',
+             caption='For each k, the fraction of the k smallest-p genes of one modality that '
+                     'are also among the k smallest of the other (genes in both).')
+    anyd = summary[summary['direction'] == 'any'].set_index('comparison')
+    ctx.summary = {'criterion': crit, 'comparisons': {
+        k: {'shared': int(anyd.at[k, 'shared']), 'protein': int(anyd.at[k, 'protein']),
+            'rna': int(anyd.at[k, 'rna']), 'p': float(anyd.at[k, 'p'])} for k in anyd.index}}
+
+
+def _enrich_tables(d, prefix):
+    """{(comparison, 'up' | 'down' | 'gsea'): table} of an enrichment folder."""
+    import re as _re
+    out = {}
+    for f in sorted(os.listdir(d)):
+        m = _re.fullmatch(prefix + r'enrich_(.+)_(up|down)\.tsv', f)
+        g = _re.fullmatch(prefix + r'gsea_(.+)\.tsv', f)
+        if m:
+            out[(m.group(1), m.group(2))] = pd.read_csv(os.path.join(d, f), sep='\t')
+        elif g:
+            out[(g.group(1), 'gsea')] = pd.read_csv(os.path.join(d, f), sep='\t')
+    return out
+
+
+def plot_step_rna_go_overlap(ctx):
+    pdir = os.path.dirname(ctx.inp('enrich', opt.RECORD_FILE))
+    rdir = os.path.dirname(ctx.inp('rna_de', opt.RECORD_FILE))
+    keys_p = _contrasts(ctx).get('keys', [])
+    keys_r = (opt.read_json(os.path.join(rdir, 'rna_contrasts.json'), {}) or {}).get('keys', [])
+    keys = [k for k in keys_p if k in keys_r]
+    if not keys:
+        raise ValueError('no comparison has both protein and RNA results')
+    if not (ctx.rec('rna_de').get('summary') or {}).get('enrichment'):
+        raise ValueError('the RNA DE step ran no enrichment (turn on "Enrichment as the '
+                         'Enrichment step above")')
+    ps = rna.term_sets(_enrich_tables(pdir, ''))
+    rs = rna.term_sets(_enrich_tables(rdir, 'rna_'))
+    rows, shared = [], []
+    empty = pd.DataFrame(columns=['Description', 'padj'])
+    for k in keys:
+        for d in ('up', 'down'):
+            a, b = ps.get((k, d), empty), rs.get((k, d), empty)
+            both = a.index.intersection(b.index)
+            union = a.index.union(b.index)
+            rows.append({'comparison': k, 'direction': d, 'protein': len(a), 'rna': len(b),
+                         'shared': len(both),
+                         'jaccard': len(both) / len(union) if len(union) else np.nan})
+            for t in both:
+                shared.append({'comparison': k, 'direction': d, 'term': t,
+                               'Description': a.at[t, 'Description'],
+                               'protein_padj': float(a.at[t, 'padj']),
+                               'rna_padj': float(b.at[t, 'padj'])})
+    summary = pd.DataFrame(rows)
+    if not (summary['protein'].sum() or summary['rna'].sum()):
+        raise ValueError('no significant terms for either the proteins or the RNA')
+    shared = pd.DataFrame(shared, columns=['comparison', 'direction', 'term', 'Description',
+                                           'protein_padj', 'rna_padj'])
+    ctx.table(summary, 'go_overlap_summary.tsv', 'Enriched terms: protein vs RNA', index=False,
+              caption='Significant terms (the Enrichment step\'s adjusted-p cutoff); GSEA terms '
+                      'split by the sign of NES.')
+    ctx.table(shared, 'go_shared_terms.tsv', 'Terms significant in both', index=False)
+    ctx.plot(lambda: rna.plot_go_overlap(summary), 'go_overlap_rna.png',
+             'Enriched terms: protein vs RNA')
+    if len(shared):
+        ctx.plot(lambda: rna.plot_shared_terms(shared, ctx.params['top_n']),
+                 'go_shared_terms.png', 'Terms significant in both')
+    ctx.summary = {'shared_terms': int(len(shared)),
+                   'protein_terms': int(summary['protein'].sum()),
+                   'rna_terms': int(summary['rna'].sum())}
+
+
 STEP_FUNCS = {
     'read': step_read, 'channel_norm': step_channel_norm, 'channel_split': step_channel_split,
     'precursor_filter': step_precursor_filter, 'peptide_filter': step_peptide_filter,
@@ -1918,7 +2342,8 @@ STEP_FUNCS = {
     'run_cut': step_run_cut, 'qc_matrix': step_qc_matrix, 'outlier_qc': step_outlier_qc,
     'feature_cut': step_feature_cut, 'normalize': step_normalize, 'quant': step_quant,
     'de_fit': step_de_fit, 'correct': step_correct, 'enrich': step_enrich,
-    'cluster_profiles': step_cluster_profiles, 'rna_corr': step_rna_corr,
+    'cluster_profiles': step_cluster_profiles, 'rna_load': step_rna_load,
+    'rna_corr': step_rna_corr, 'rna_de': step_rna_de,
     'turnover_fit': step_turnover_fit, 'growth_rate': step_growth_rate,
     'turnover_rates': step_turnover_rates,
     'plot_ids': plot_step_ids, 'plot_quantities': plot_step_quantities,
@@ -1931,6 +2356,8 @@ STEP_FUNCS = {
     'plot_pval_hist': plot_step_pval_hist, 'plot_ma': plot_step_ma,
     'plot_se_trend': plot_step_se_trend, 'plot_de_overlap': plot_step_de_overlap,
     'plot_de_heatmap': plot_step_de_heatmap, 'plot_enrich_dot': plot_step_enrich_dot,
+    'plot_rna_de_overlap': plot_step_rna_de_overlap,
+    'plot_rna_go_overlap': plot_step_rna_go_overlap,
 }
 assert set(STEP_FUNCS) == set(opt.STEP_IDS), set(opt.STEP_IDS) ^ set(STEP_FUNCS)
 

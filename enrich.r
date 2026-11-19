@@ -50,20 +50,22 @@ map_ids <- function(ids) {
     tok <- first_token(ids)
     out <- rep(NA_character_, length(tok))
     up <- is_uniprot(tok)
-    if (any(up)) {
-        m <- suppressMessages(AnnotationDbi::select(orgdb, keys = unique(tok[up]),
-                                                    columns = to_type, keytype = "UNIPROT"))
-        m <- m[!is.na(m[[to_type]]) & !duplicated(m$UNIPROT), ]
-        out[up] <- m[[to_type]][match(tok[up], m$UNIPROT)]
+    lookup <- function(keys, keytype, col) {
+        # select() fails when none of the keys is valid (e.g. gene symbols that
+        # look like accessions): no match then.
+        m <- tryCatch(suppressMessages(AnnotationDbi::select(orgdb, keys = unique(keys),
+                                                             columns = col, keytype = keytype)),
+                      error = function(e) NULL)
+        if (is.null(m)) return(rep(NA_character_, length(keys)))
+        m <- m[!is.na(m[[col]]) & !duplicated(m[[keytype]]), ]
+        m[[col]][match(keys, m[[keytype]])]
     }
-    if (any(!up)) {
-        if (to_type == "SYMBOL") out[!up] <- tok[!up]
-        else {
-            m <- suppressMessages(AnnotationDbi::select(orgdb, keys = unique(tok[!up]),
-                                                        columns = "ENTREZID", keytype = "SYMBOL"))
-            m <- m[!is.na(m$ENTREZID) & !duplicated(m$SYMBOL), ]
-            out[!up] <- m$ENTREZID[match(tok[!up], m$SYMBOL)]
-        }
+    if (any(up)) out[up] <- lookup(tok[up], "UNIPROT", to_type)
+    # Identifiers that are not (mapped) UniProt accessions are taken as symbols.
+    rest <- is.na(out)
+    if (any(rest)) {
+        if (to_type == "SYMBOL") out[rest] <- tok[rest]
+        else out[rest] <- lookup(tok[rest], "SYMBOL", "ENTREZID")
     }
     out
 }

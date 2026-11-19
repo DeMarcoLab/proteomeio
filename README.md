@@ -135,7 +135,9 @@ that read it, and independent ones still run.
 | `correct` | quant (de) | regress batch / missingness / covariates out (coefficients from the DE fit, or its own regression), SEs propagated |
 | `enrich` | de | ORA or GSEA on GO / KEGG / Reactome (clusterProfiler), or g:Profiler ORA |
 | `cluster_profiles` | de, quant | k-means / hierarchical clusters of condition-mean profiles |
-| `rna_corr` | quant | RNA-protein correlation |
+| `rna_load` | quant, qcmat | RNA table (counts / TPM / log): samples table with conditions and matched protein runs; protein groups mapped to genes (report `Genes`) |
+| `rna_corr` | rna, quant | protein vs RNA: mean abundance, condition fold changes (vs the other shared conditions), PC loadings alignment, per-gene correlation and sample matching over matched samples |
+| `rna_de` | rna (de, enrich) | limma voom / trend with the protein DE's comparisons; the Enrichment step's analysis on the RNA genes |
 | `turnover_fit`, `growth_rate`, `turnover_rates` *(multiplexed)* | quant, runs | fraction new and turnover fits; growth rate; synthesis / degradation |
 
 Plot steps (`plot_ids`, `plot_quantities`, `plot_pg_counts`, `plot_pg_hist`,
@@ -143,9 +145,37 @@ Plot steps (`plot_ids`, `plot_quantities`, `plot_pg_counts`, `plot_pg_hist`,
 `plot_rank_abundance`, `plot_sample_corr`, `plot_runs_per_protein`,
 `plot_quant_qc`, `plot_pca`, `plot_mds`, `plot_volcano`, `plot_pval_hist`,
 `plot_ma`, `plot_se_trend`, `plot_de_overlap`, `plot_de_heatmap`,
-`plot_enrich_dot`) draw from the node they hang off: a PCA under the
+`plot_enrich_dot`, `plot_rna_de_overlap`, `plot_rna_go_overlap`) draw from the node they hang off: a PCA under the
 quantification shows the uncorrected matrix, under the correction the
 corrected one.
+
+### RNA alongside the proteins
+
+Add **RNA table** at the end of a branch (below Enrichment); the UI chains
+**RNA-protein comparison** and **RNA differential expression** below it, with
+the two overlap plots. The table is genes x samples (CSV / TSV, optionally
+gzipped), rows named by a symbol column (`gene_name`, `symbol`, ...) or the
+first column; Ensembl-only tables are refused (add a symbol column). Genes are
+joined to protein groups by symbol, ignoring case; per gene the most
+abundant protein group is used.
+
+The RNA samples table (UI: *Load samples from the table*) sets, per sample
+column, whether it is used, its **condition** and its **matched protein run**.
+The two are independent:
+
+- *Condition level* — name RNA conditions as the protein conditions (below a
+  channel split: the condition without the channel). Shared conditions give
+  the fold-change comparison (each condition's mean minus the mean of the other
+  shared conditions' means), and RNA DE uses the protein DE's comparisons
+  (those using a condition the RNA lacks are left out), so DE genes and
+  enriched terms can be compared per comparison.
+- *Sample level* — with at least 3 RNA samples matched to protein runs:
+  per-gene correlation across the matched samples (against shuffled pairings)
+  and a sample x sample correlation heatmap that shows mislabelled pairs.
+
+Mean abundance and the PC alignment (loading correlations and principal
+angles between the top-k PC subspaces of each modality, on the same genes,
+against shuffled genes) need neither.
 
 Steps, parameters, types, defaults and help are defined once, in
 `options.py` (standard library only): `python process.py describe` prints them
