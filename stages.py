@@ -1508,7 +1508,9 @@ def _run_enrich_r(ctx, mode, df, prefix, universe=None, p=None):
     print(r.stdout)
     if r.returncode != 0:
         print(r.stderr)
-        raise RuntimeError(f'enrich.r failed (exit {r.returncode}): {r.stderr.strip()[-300:]}')
+        err = r.stderr[r.stderr.rfind('Error'):] if 'Error' in r.stderr else r.stderr
+        err = ' '.join(err.replace('Execution halted', '').split())
+        raise RuntimeError(f'enrich.r failed (exit {r.returncode}): {err[-400:]}')
     rd = lambda f: (pd.read_csv(f) if os.path.exists(f) and os.path.getsize(f) > 3  # noqa: E731
                     else pd.DataFrame())
     if mode == 'ora':
@@ -1869,6 +1871,11 @@ def step_rna_de(ctx):
             print('  Note: the protein enrichment used g:Profiler; the RNA runs clusterProfiler '
                   'with the same database and thresholds')
         universe = list(log.index)
+        errors = []
+        print(f'  enrichment: {ep["database"]} ({ep["go_organism"]}), lists at p < '
+              f'{ep["pval_thresh"]} and {ep["fc_min"]} < |log2 FC| < {ep["fc_max"]}'
+              if ep['analysis'] == 'ora' else f'  enrichment: GSEA {ep["database"]} '
+              f'({ep["go_organism"]})')
         for key, t in tables.items():
             try:
                 if ep['analysis'] == 'gsea':
@@ -1892,6 +1899,7 @@ def step_rna_de(ctx):
             except Exception as exc:
                 print(f'  {key} enrichment failed: {exc}')
                 enrich[key] = 'failed'
+                errors.append(f'{key}: {exc}')
                 continue
             for side, df in (('up', eu), ('down', ed)):
                 if not df.empty:
@@ -1900,6 +1908,9 @@ def step_rna_de(ctx):
             enrich[key] = {'up': int(len(eu)), 'down': int(len(ed)),
                            'genes_up': int(len(up)), 'genes_down': int(len(down))}
             print(f'  {key}: {len(up)} up / {len(down)} down genes -> {len(eu)} / {len(ed)} terms')
+        if errors and len(errors) == len(tables):
+            raise ValueError('RNA enrichment failed for every comparison: '
+                             + errors[0].replace('\n', ' ')[-400:])
     elif p['enrich']:
         print('  no Enrichment step above: no RNA enrichment')
     shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
@@ -2317,6 +2328,12 @@ def plot_step_rna_go_overlap(ctx):
                                'protein_padj': float(a.at[t, 'padj']),
                                'rna_padj': float(b.at[t, 'padj'])})
     summary = pd.DataFrame(rows)
+    if not summary['rna'].sum():
+        en = ctx.rec('rna_de').get('summary', {}).get('enrichment') or {}
+        print('  No significant RNA terms. Per comparison (RNA DE step): '
+              + '; '.join(f'{k}: {v}' for k, v in en.items())
+              + '. With gene lists of 0, loosen the Enrichment step\'s p / fold-change '
+                'cutoffs; with lists but no terms, check its organism and the RNA DE log.')
     if not (summary['protein'].sum() or summary['rna'].sum()):
         raise ValueError('no significant terms for either the proteins or the RNA')
     shared = pd.DataFrame(shared, columns=['comparison', 'direction', 'term', 'Description',

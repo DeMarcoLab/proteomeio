@@ -61,13 +61,33 @@ map_ids <- function(ids) {
         m[[col]][match(keys, m[[keytype]])]
     }
     if (any(up)) out[up] <- lookup(tok[up], "UNIPROT", to_type)
-    # Identifiers that are not (mapped) UniProt accessions are taken as symbols.
+    # Identifiers that are not (mapped) UniProt accessions are taken as symbols,
+    # matched to the OrgDb's symbols ignoring case (ACTB / Actb).
     rest <- is.na(out)
     if (any(rest)) {
-        if (to_type == "SYMBOL") out[rest] <- tok[rest]
-        else out[rest] <- lookup(tok[rest], "SYMBOL", "ENTREZID")
+        sym <- canon_symbol(tok[rest])
+        if (to_type == "SYMBOL") out[rest] <- sym
+        else out[rest] <- lookup(sym, "SYMBOL", "ENTREZID")
     }
     out
+}
+
+org_symbols <- keys(orgdb, keytype = "SYMBOL")
+canon_symbol <- function(x) {
+    hit <- org_symbols[match(toupper(x), toupper(org_symbols))]
+    ifelse(x %in% org_symbols | is.na(hit), x, hit)
+}
+
+# Stop with a clear message when the identifiers are not of this organism
+# (e.g. mouse symbols against org.Hs.eg.db): enrichment would find nothing.
+check_known <- function(mapped, what, min_frac = 0.05) {
+    n <- sum(!is.na(mapped))
+    known <- if (to_type == "SYMBOL") sum(mapped %in% org_symbols) else n
+    cat(sprintf("%s: %d / %d identifiers known to %s\n", what, known, length(mapped), orgdb_pkg))
+    if (length(mapped) >= 20 && known < min_frac * length(mapped))
+        stop(sprintf(paste0("only %d of %d %s identifiers are genes of %s: is the organism ",
+                            "right? (e.g. %s)"), known, length(mapped), what, orgdb_pkg,
+                     paste(head(unique(na.omit(mapped)), 4), collapse = ", ")))
 }
 
 as_df <- function(res) {
@@ -85,12 +105,15 @@ as_df <- function(res) {
 in_df <- read.csv(input_csv, stringsAsFactors = FALSE)
 in_df$mapped <- map_ids(in_df$gene)
 cat(sprintf("mapped %d / %d identifiers to %s\n", sum(!is.na(in_df$mapped)), nrow(in_df), to_type))
+check_known(in_df$mapped, "input", if (mode == "gsea") 0.3 else 0.05)
 
 if (mode == "ora") {
     universe <- NULL
     if (nzchar(universe_csv) && file.exists(universe_csv)) {
         u <- read.csv(universe_csv, stringsAsFactors = FALSE)
-        universe <- unique(na.omit(map_ids(u[[1]])))
+        universe <- map_ids(u[[1]])
+        check_known(universe, "universe", 0.3)
+        universe <- unique(na.omit(universe))
         if (length(universe) == 0) universe <- NULL
     }
     run <- function(genes) {
