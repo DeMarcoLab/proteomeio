@@ -2291,7 +2291,7 @@ def _enrich_tables(d, prefix):
 def plot_step_rna_go_overlap(ctx):
     pdir = os.path.dirname(ctx.inp('enrich', opt.RECORD_FILE))
     rdir = os.path.dirname(ctx.inp('rna_de', opt.RECORD_FILE))
-    keys_p = _contrasts(ctx).get('keys', [])
+    keys_p = list((ctx.rec('enrich').get('summary') or {}).get('comparisons') or {})
     keys_r = (opt.read_json(os.path.join(rdir, 'rna_contrasts.json'), {}) or {}).get('keys', [])
     keys = [k for k in keys_p if k in keys_r]
     if not keys:
