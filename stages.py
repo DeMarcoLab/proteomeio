@@ -2204,16 +2204,34 @@ def plot_step_de_heatmap(ctx):
 
 def plot_step_enrich_dot(ctx):
     d = os.path.dirname(ctx.inp('enrich', 'stage.json'))
-    tables = {}
+    summ = ctx.rec('enrich').get('summary', {}) or {}
+    gsea = summ.get('analysis') == 'gsea'
+    # One panel per list the enrich step ran, in its order: a list with no
+    # terms has no table, so it gets an empty panel rather than vanishing.
+    names, notes = [], {}
+    for key, res in (summ.get('comparisons') or {}).items():
+        lists = [f'gsea_{key}'] if gsea else [f'enrich_{key}_up', f'enrich_{key}_down']
+        names += lists
+        if res == 'failed':
+            notes.update({n: 'enrichment failed' for n in lists})
+        elif not gsea and isinstance(res, dict):
+            for side in ('up', 'down'):
+                if not res.get(f'genes_{side}', 1):
+                    notes[f'enrich_{key}_{side}'] = f'no {side}-regulated proteins'
     for f in sorted(os.listdir(d)):
-        if f.endswith('.tsv') and (f.startswith('enrich_') or f.startswith('gsea_')):
-            tables[f[:-4]] = pd.read_csv(os.path.join(d, f), sep='\t')
-    for i in range(0, len(tables), 8):
-        part = dict(list(tables.items())[i:i + 8])
-        ctx.fig(plot_enrich_dot(part, ctx.params['top_n']),
-                f'enrich_dot{"" if i == 0 else f"_{i // 8 + 1}"}.png', 'Enrichment dot plot')
+        if f.endswith('.tsv') and (f.startswith('enrich_') or f.startswith('gsea_')) \
+                and f[:-4] not in names:
+            names.append(f[:-4])
+    tables = {}
+    for n in names:
+        f = os.path.join(d, f'{n}.tsv')
+        tables[n] = pd.read_csv(f, sep='\t') if os.path.exists(f) else pd.DataFrame()
     if not tables:
-        raise ValueError('no enriched terms')
+        notes[''] = 'No DE comparisons were enriched'
+    items = list(tables.items())
+    for i in range(0, max(len(items), 1), 8):
+        ctx.fig(plot_enrich_dot(dict(items[i:i + 8]), ctx.params['top_n'], notes),
+                f'enrich_dot{"" if i == 0 else f"_{i // 8 + 1}"}.png', 'Enrichment dot plot')
 
 
 def _rna_de_tables(ctx):

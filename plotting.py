@@ -1156,14 +1156,29 @@ def _ratio(x):
         return np.nan
 
 
-def plot_enrich_dot(tables, top_n=15):
+def plot_enrich_dot(tables, top_n=15, notes=None):
     """Dot plot per enrichment list: the top terms by adjusted p; x = gene
-    ratio (ORA) or NES (GSEA), size = genes, colour = -log10 adjusted p."""
-    tables = {k: v for k, v in tables.items() if v is not None and len(v)}
+    ratio (ORA) or NES (GSEA), size = genes, colour = -log10 adjusted p.
+
+    A list that is empty or None gets an empty panel saying why: its entry
+    in *notes*, or "no enriched terms"."""
+    notes = notes or {}
     if not tables:
-        raise ValueError('no enriched terms to show')
+        fig, ax = plt.subplots(figsize=(6, 2.2))
+        ax.axis('off')
+        ax.text(0.5, 0.5, notes.get('', 'No enrichment results to show'), ha='center',
+                va='center', fontsize=10, wrap=True)
+        return fig
     fig, axes = _grid(len(tables), 6.4, max(3, 0.28 * top_n + 1.2), ncol=2)
     for ax, (k, df) in zip(axes, tables.items()):
+        if df is None or not len(df):
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.text(0.5, 0.5, notes.get(k, 'no enriched terms'), ha='center', va='center',
+                    fontsize=9, color='#666666', transform=ax.transAxes)
+            ax.set_title(k, fontsize=9)
+            _tidy(ax)
+            continue
         padj = 'p.adjust' if 'p.adjust' in df else next((c for c in df if 'adj' in c.lower()), None)
         d = df.sort_values(padj).head(top_n) if padj else df.head(top_n)
         desc = d.get('Description', d.iloc[:, 0]).astype(str).str.slice(0, 50)
