@@ -58,7 +58,7 @@ try:
     from .impute_plots import (plot_truth_vs_imputed, plot_runs_per_protein,
                                plot_missingness_vs_median)
     from . import rna
-    from .rna import run_limma as run_rna_limma
+    from .rna import run_limma as run_rna_limma, run_deseq2 as run_rna_deseq2
 except ImportError:
     # Running as a standalone script (python process.py ...)
     import sys as _sys
@@ -90,7 +90,8 @@ except ImportError:
         plot_truth_vs_imputed, plot_runs_per_protein, plot_missingness_vs_median,
     )
     from proteomeio import rna  # type: ignore[no-redef]
-    from proteomeio.rna import run_limma as run_rna_limma  # type: ignore[no-redef]
+    from proteomeio.rna import (  # type: ignore[no-redef]
+        run_limma as run_rna_limma, run_deseq2 as run_rna_deseq2)
 
 
 _ORGDB_MAP = {
@@ -1843,17 +1844,25 @@ def step_rna_de(ctx):
     else:
         weights = rna.scheme_contrasts(p['dea_scheme'], conds, p['reference_condition'])
     counts_path = ctx.inp('rna', 'rna_counts.parquet')
+    method = p.get('de_method') or 'deseq2'
     if os.path.exists(counts_path):
-        expr, mode = _read_parquet(counts_path), 'voom'
+        expr, mode = _read_parquet(counts_path), ('deseq2' if method == 'deseq2' else 'voom')
     else:
         expr, mode = log, 'trend'
-    tables = run_rna_limma(expr, cond, weights, mode, p['p_adjust'], ctx.subdir('work'),
-                           rscript=ctx.rscript)
+        if method == 'deseq2':
+            print('  the RNA values are not counts: limma-trend instead of DESeq2')
+    if mode == 'deseq2':
+        tables = run_rna_deseq2(expr, cond, weights, p['p_adjust'])
+    else:
+        tables = run_rna_limma(expr, cond, weights, mode, p['p_adjust'], ctx.subdir('work'),
+                               rscript=ctx.rscript)
     n_sig = {}
     for key, t in tables.items():
         t.index.name = 'gene'
         ctx.table(t, f'rna_dea_{key}.tsv', f'RNA DE: {key}',
-                  caption=f'limma ({mode}); log2FC is the log2 fold change.')
+                  caption=('DESeq2 (Wald test; t is the Wald statistic, AveExpr the log2 mean '
+                           'normalised count)' if mode == 'deseq2' else f'limma ({mode})')
+                  + '; log2FC is the log2 fold change.')
         sig = t['adj.P.Val'] < 0.05
         n_sig[key] = {'up': int((sig & (t['log2FC'] > 0)).sum()),
                       'down': int((sig & (t['log2FC'] < 0)).sum())}

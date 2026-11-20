@@ -530,6 +530,79 @@ def run_limma(expr, conditions, contrasts, mode, padj, workdir, rscript='Rscript
     return out
 
 
+_PADJ = {'BH': 'fdr_bh', 'BY': 'fdr_by', 'holm': 'holm', 'bonferroni': 'bonferroni'}
+
+
+def run_deseq2(counts, conditions, contrasts, padj='BH', alpha=0.05, n_cpus=None):
+    """DESeq2 (PyDESeq2) on genes x samples raw *counts*, design ~condition:
+    median-of-ratios size factors, negative-binomial GLM, Wald tests, Cook's
+    outlier and independent filtering, as the bulk RNA notebook. *contrasts*
+    {key: {condition: weight}} become contrast vectors over the design
+    coefficients. Returns {key: table indexed by gene with log2FC (unshrunk),
+    AveExpr (log2 mean normalised count), t (Wald statistic), P.Value,
+    adj.P.Val, baseMean, lfcSE}. adj.P.Val is NA for genes the independent
+    filter or Cook's distance leaves out (as in DESeq2)."""
+    try:
+        from pydeseq2.dds import DeseqDataSet
+        from pydeseq2.ds import DeseqStats
+        from pydeseq2.default_inference import DefaultInference
+    except ImportError as exc:
+        raise RuntimeError('DESeq2 needs the Python package pydeseq2 (pip install "pydeseq2>=0.5") '
+                           'in the environment running proteomeio, or choose limma-voom as the '
+                           'RNA DE method') from exc
+    samples = list(conditions.index)
+    x = counts[samples].fillna(0)
+    xi = x.round()
+    if (x - xi).abs().to_numpy().max() > 1e-6:
+        print('  counts are not whole numbers (estimated counts?): rounded for DESeq2')
+    conds = sorted(set(conditions))
+    # Safe level names for the formula; c1 (first sorted condition) is the baseline.
+    cname = {c: f'c{i + 1}' for i, c in enumerate(conds)}
+    obs = pd.DataFrame({'condition': pd.Categorical([cname[c] for c in conditions],
+                                                    categories=[cname[c] for c in conds])},
+                       index=pd.Index([str(s) for s in samples]))
+    mat = pd.DataFrame(xi.T.to_numpy(dtype=int), index=obs.index,
+                       columns=[str(g) for g in x.index])
+    if n_cpus is None:
+        try:
+            n_cpus = len(os.sched_getaffinity(0))
+        except AttributeError:
+            n_cpus = os.cpu_count() or 1
+    inference = DefaultInference(n_cpus=max(1, min(8, n_cpus)))
+    dds = DeseqDataSet(counts=mat, metadata=obs, design='~condition', refit_cooks=True,
+                       inference=inference, quiet=True)
+    dds.deseq2()
+    print(f'DESeq2 (PyDESeq2): {mat.shape[1]} genes x {mat.shape[0]} samples, size factors '
+          + ', '.join(f'{v:.2f}' for v in np.asarray(dds.obs['size_factors'])))
+    # The design row of each condition: a contrast over condition means is the
+    # same combination of these rows over the coefficients.
+    dm = dds.obsm['design_matrix']
+    rows = {c: dm.loc[obs.index[obs['condition'] == cname[c]][0]].to_numpy(dtype=float)
+            for c in conds}
+    out = {}
+    from statsmodels.stats.multitest import multipletests
+    for k, w in contrasts.items():
+        vec = sum(float(wt) * rows[c] for c, wt in w.items() if c in rows)
+        ds = DeseqStats(dds, contrast=np.asarray(vec, dtype=float), alpha=alpha,
+                        inference=inference, quiet=True)
+        ds.summary()
+        r = ds.results_df
+        adj = r['padj'].astype(float)
+        if padj != 'BH':
+            ok = adj.notna() & r['pvalue'].notna()
+            if ok.any():
+                adj[ok] = multipletests(r.loc[ok, 'pvalue'], method=_PADJ[padj])[1]
+        t = pd.DataFrame({'log2FC': r['log2FoldChange'].to_numpy(),
+                          'AveExpr': np.log2(r['baseMean'].to_numpy() + 0.5),
+                          't': r['stat'].to_numpy(), 'P.Value': r['pvalue'].to_numpy(),
+                          'adj.P.Val': adj.to_numpy(), 'baseMean': r['baseMean'].to_numpy(),
+                          'lfcSE': r['lfcSE'].to_numpy()},
+                         index=pd.Index(x.index, name='gene'))
+        out[k] = t
+        print(f'{k}: {int((t["adj.P.Val"] < alpha).sum())} genes at adj. p < {alpha}')
+    return out
+
+
 def ora_lists(table, pval, fc_min, fc_max):
     lfc, sig = table['log2FC'], table['P.Value'] < pval
     up = table.index[(lfc > fc_min) & (lfc < fc_max) & sig]

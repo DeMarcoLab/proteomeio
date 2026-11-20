@@ -464,12 +464,19 @@ STEPS = [
      ]},
     {'id': 'rna_de', 'title': 'RNA differential expression', 'kind': 'data', 'code': 1,
      'needs': ['rna', 'de?', 'enrich?'], 'provides': ['rna_de'], 'skip': 'off',
-     'short': '{dea_scheme}',
-     'desc': 'limma on the RNA conditions (voom for counts, limma-trend for log values), '
-             'with the comparisons of the protein differential abundance above, so the two '
-             'can be compared. With an Enrichment step above, the same enrichment (database, '
-             'thresholds) on the RNA genes against the tested RNA genes.',
+     'short': '{de_method}, {dea_scheme}',
+     'desc': 'DESeq2 (or limma-voom) on the RNA counts of each condition, with the comparisons '
+             'of the protein differential abundance above, so the two can be compared; '
+             'limma-trend for log or TPM-like values. With an Enrichment step above, the same '
+             'enrichment (database, thresholds) on the RNA genes against the tested RNA genes.',
      'fields': [
+         {'key': 'de_method', 'label': 'Method (counts)', 'type': 'enum', 'default': 'deseq2',
+          'choices': ['deseq2', 'voom'],
+          'labels': {'deseq2': 'DESeq2 (PyDESeq2)', 'voom': 'limma-voom (TMM)'},
+          'help': 'DESeq2: median-of-ratios size factors, negative-binomial GLM, as the bulk '
+                  'RNA notebook (needs pydeseq2). limma-voom: TMM normalisation, precision '
+                  'weights, robust empirical Bayes. Log or TPM-like values always use '
+                  'limma-trend.'},
          {'key': 'dea_scheme', 'label': 'Comparisons', 'type': 'enum', 'default': 'protein',
           'choices': ['protein', 'pairwise', 'reference', 'vs-mean'],
           'labels': {'protein': 'As the protein differential abundance',
