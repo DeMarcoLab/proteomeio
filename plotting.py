@@ -292,7 +292,7 @@ def plot_mds_se(coords, batches, conditions, colors=None, run_labels=None,
 def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
                  highlight=None, pcadf=None, xlim=(-4, 4), ylim=(-1, 25),
                  figsize=(8, 6), ax=None, title='Volcano plot',
-                 adjust_text=True):
+                 adjust_text=True, xlabel=None):
     """Volcano plot from limma results.
 
     Parameters
@@ -310,6 +310,8 @@ def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
     adjust_text : bool
         If True (default), use adjustText to repel labels. Labels are
         always clamped to xlim/ylim regardless of this setting.
+    xlabel : str or None
+        x-axis label (default: *coef_col*).
     """
     from adjustText import adjust_text as _adjust_text
     import matplotlib.colors as mcolors
@@ -369,7 +371,7 @@ def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
 
     ax.set_xlim(*xlim)
     ax.set_ylim(*ylim)
-    ax.set_xlabel(coef_col)
+    ax.set_xlabel(xlabel or coef_col)
     ax.set_ylabel(f'-log10({pval_col})')
     ax.set_title(title)
     ax.legend()

@@ -565,12 +565,14 @@ class StageContext:
         os.makedirs(p, exist_ok=True)
         return p
 
-    def fig(self, fig, name, title, caption=''):
+    def fig(self, fig, name, title, caption='', info=''):
+        """*info*: what the axes, colours and sizes show, for an expandable
+        note in the UI."""
         _save_fig(fig, self.path(name))
         if os.path.exists(os.path.join(self.dir, name)):
-            self.plots.append({'file': name, 'title': title, 'caption': caption})
+            self.plots.append({'file': name, 'title': title, 'caption': caption, 'info': info})
 
-    def plot(self, make, name, title, caption=''):
+    def plot(self, make, name, title, caption='', info=''):
         """ctx.fig(make(), ...), but a plot that fails is logged and skipped."""
         try:
             fig = make()
@@ -580,11 +582,12 @@ class StageContext:
             self.skipped.append({'file': name, 'title': title,
                                  'reason': f'{type(exc).__name__}: {exc}'})
             return
-        self.fig(fig, name, title, caption=caption)
+        self.fig(fig, name, title, caption=caption, info=info)
 
-    def table(self, df, name, title, index=True, caption=''):
+    def table(self, df, name, title, index=True, caption='', info=''):
+        """*info*: what the columns mean, for an expandable note in the UI."""
         df.to_csv(self.path(name), sep='\t' if name.endswith('.tsv') else ',', index=index)
-        self.tables.append({'file': name, 'title': title, 'caption': caption,
+        self.tables.append({'file': name, 'title': title, 'caption': caption, 'info': info,
                             'rows': int(len(df))})
 
     def manifest(self):
@@ -679,6 +682,84 @@ def _best_matrix(ctx):
 
 def _contrasts(ctx):
     return opt.read_json(ctx.inp('de', 'contrasts.json'), {}) or {}
+
+
+def _side(weights):
+    """A readable name for one side of a contrast, from {condition: weight > 0}."""
+    items = sorted(weights.items(), key=lambda x: (-x[1], x[0]))
+    if not items:
+        return ''
+    if len(items) == 1 and np.isclose(items[0][1], 1):
+        return items[0][0]
+    ws = [w for _, w in items]
+    names = ', '.join(c for c, _ in items)
+    if np.allclose(ws, ws[0]):
+        if np.isclose(sum(ws), 1):
+            return f'the mean of {names}'
+        if np.isclose(ws[0], 1):
+            return ' + '.join(c for c, _ in items)
+    return ' + '.join(f'{w:g}·{c}' for c, w in items)
+
+
+def _direction(key, weights=None):
+    """What the sign of Coef.cond means for comparison *key*:
+    {'up': ..., 'down': ...}, each a phrase such as 'higher in A than in B'
+    (up: Coef.cond > 0, the ORA "up" list; down: Coef.cond < 0).
+
+    *weights* ({condition: weight}) describes a custom contrast; otherwise
+    the key is read: ``A_vs_B``, ``A_vs_others``, and the per-channel
+    ``A_vs_B__ch`` (within), ``A_vs_B__b_over_a`` (interaction) and
+    ``b_vs_a__C`` (between)."""
+    if weights:
+        pos = _side({c: w for c, w in weights.items() if w > 0})
+        neg = _side({c: -w for c, w in weights.items() if w < 0})
+        if not neg:
+            return {'up': f'{pos} above zero', 'down': f'{pos} below zero'}
+        if not pos:
+            return {'up': f'{neg} below zero', 'down': f'{neg} above zero'}
+        return {'up': f'higher in {pos} than in {neg}', 'down': f'higher in {neg} than in {pos}'}
+    head, _, tail = key.partition('__')
+    a, sep, b = head.partition('_vs_')
+    if not sep or not a or not b:
+        return {'up': f'{key} positive', 'down': f'{key} negative'}
+    if b == 'others':
+        b = 'the mean of the other conditions'
+        up, down = f'higher in {a} than {b}', f'lower in {a} than {b}'
+    else:
+        up, down = f'higher in {a} than in {b}', f'higher in {b} than in {a}'
+    if '_over_' in tail:
+        hi, lo = tail.split('_over_', 1)
+        r = f'log({hi}/{lo})'
+        if b.startswith('the mean'):
+            return {'up': f'{r} larger in {a} than {b}', 'down': f'{r} smaller in {a} than {b}'}
+        return {'up': f'{r} larger in {a} than in {b}', 'down': f'{r} larger in {b} than in {a}'}
+    if tail:
+        return {'up': f'{up} ({tail})', 'down': f'{down} ({tail})'}
+    return {'up': up, 'down': down}
+
+
+def _directions(ctx):
+    """{comparison: _direction(...)} for the DE step above."""
+    info = _contrasts(ctx)
+    saved = info.get('directions') or {}
+    return {k: saved.get(k) or _direction(k) for k in info.get('keys', [])}
+
+
+def _sign_note(d, what='Coef.cond'):
+    return f'{what} > 0: {d["up"]}; {what} < 0: {d["down"]}.'
+
+
+def _de_table_info(d, design_terms, p_adjust='BH'):
+    terms = ', '.join(design_terms) or 'none'
+    return (f'Coef.cond: the fold change of this comparison, as a natural log (divide by '
+            f'ln 2 = 0.693 for log2). {_sign_note(d)}\n'
+            'SE.cond: its standard error. t.cond: moderated t statistic (Coef.cond / SE.cond, '
+            'with the variance shrunk across proteins).\n'
+            f'P.value.cond: moderated t-test p-value; adj.P.Val.cond: adjusted for multiple '
+            f'testing across proteins ({p_adjust}).\n'
+            f'Other Coef.<term> columns: the fitted effect of each other design term (natural '
+            f'log). Covariates in the design: {terms}; a condition column is that condition '
+            f'against the reference absorbed in the intercept.')
 
 
 def _dea_tables(ctx, kept=None):
@@ -1007,7 +1088,10 @@ def step_run_cut(ctx):
               + (f'cutoff {c:.0f} {metric}; dropping {n}/{len(sub)}'
                  if np.isfinite(c) else f'no cut ({cut.get("reason", "")})'))
     ctx.fig(fig, f'run_cut_{method}.png', 'Run cut',
-            caption=f'{label}, {p["run_cut_by"]}: the fit and the cutoff.')
+            caption=f'{label}, {p["run_cut_by"]}: the fit and the cutoff.',
+            info=f'x: {label}. y: density (a histogram of the runs, scaled to area 1). The '
+                 'curves are the fitted distribution (its components, or a smoothed density); '
+                 'runs left of the vertical cutoff line are dropped.')
     _finish_runs(ctx, t, 'the run cut', {'run_cut': cuts})
 
 
@@ -1086,7 +1170,15 @@ def step_outlier_qc(ctx):
     stats.index = run_of.values
     stats.index.name = 'Run'
     ctx.table(stats, 'outlier_stats.csv', 'Outlier statistics per run')
-    ctx.plot(lambda: plot_outliers(stats, p['mad']), 'outliers.png', 'Outlier criteria')
+    ctx.plot(lambda: plot_outliers(stats, p['mad']), 'outliers.png', 'Outlier criteria',
+             info='One bar per sample (red: flagged as an outlier).\n'
+                  'robust z: (value - median over samples) / (1.4826 × median absolute '
+                  'deviation), a z-score that a few outliers cannot inflate.\n'
+                  'Median correlation: each sample\'s median Pearson correlation with the other '
+                  'samples' + (' of its condition' if p['within'] == 'condition' else '')
+                  + '; strongly negative z = unlike the others. PCA distance: distance from '
+                  'the centre in the first 3 principal components; strongly positive z = far '
+                  f'out. Dotted line: the cutoff (±{p["mad"]:g}).')
     bad = stats.index[stats['outlier']]
     n = _drop(t, t.index.isin(bad), f'outlier ({p["method"]})')
     keep_runs = set(t.index[t['kept']])
@@ -1117,7 +1209,10 @@ def step_feature_cut(ctx):
         for f in figs[:1]:
             ctx.fig(f, 'feature_cut_smoothed_variance.png', 'Smooth-min feature cut',
                     caption='Variance vs missing runs per protein; the dotted line is the '
-                            'cutoff.')
+                            'cutoff.',
+                    info='x: number of runs in which the protein is missing. y: variance of '
+                         'its measured log abundances (smoothed over x). Proteins right of the '
+                         'dotted line (missing in more runs) are left out of later steps.')
         nan_counts = sel.isna().sum(axis=0)
         kept = pd.Index(keep)
         threshold = int(nan_counts[kept].max()) if len(kept) else 0
@@ -1154,7 +1249,11 @@ def step_normalize(ctx):
         norm = normalize_vsn(logmat, ctx.subdir('vsn'), rscript=ctx.rscript)
     cond = samples['Condition']
     ctx.plot(lambda: plot_norm_compare(logmat / np.log(2), norm / np.log(2), cond, method),
-             'normalisation.png', 'Before and after normalisation')
+             'normalisation.png', 'Before and after normalisation',
+             info='Top: density of the log2 precursor intensities of each sample (one line '
+                  'per sample, coloured by condition); after normalisation the curves should '
+                  'line up. Bottom: the same per sample as boxes (median, quartiles, whiskers '
+                  'at 1.5 × the interquartile range; outliers hidden).')
     long = norm.stack().rename('_norm').reset_index()
     clean = clean.merge(long, on=['Precursor.Id', 'Run'], how='left')
     clean['Precursor.Normalised'] = clean['_norm'].where(clean['_norm'].notna(),
@@ -1311,7 +1410,7 @@ def step_de_fit(ctx):
                   'blocking is not applied')
         else:
             block = subj
-    groups, group_focals, mx_keys, involved = [], {}, [], {}
+    groups, group_focals, mx_keys, involved, custom_w = [], {}, [], {}, {}
     reference = p['reference_condition'] if p['dea_scheme'] == 'reference' else None
     vs_mean = p['dea_scheme'] == 'vs-mean'
     meaningful = [c for c in conditions if c != 'unknown']
@@ -1338,6 +1437,7 @@ def step_de_fit(ctx):
                     vec[c] += v
             cmat[name] = vec
             involved[name] = list(w)
+            custom_w[name] = dict(w)
         groups.append({'name': 'custom', 'design': d, 'conditions': list(d.columns),
                        'contrasts': pd.DataFrame(cmat)})
         mx_keys = list(cmat)
@@ -1409,17 +1509,21 @@ def step_de_fit(ctx):
             print(f'  {key}: {len(dea[key])}/{n0} proteins observed in >= {p["min_obs"]} '
                   'samples of each side')
     cov_frame.to_csv(ctx.path('design_terms.csv'))
+    directions = {k: _direction(k, custom_w.get(k)) for k in dea}
     n_sig = {}
     for key, df in dea.items():
         df.index.name = 'Protein.Group'
-        ctx.table(df, f'dea_{key}.tsv', f'DE: {key}',
-                  caption='All quantified proteins (the feature cut is applied by later '
-                          'steps). Coef.cond is the natural-log fold change.')
+        d = directions[key]
+        ctx.table(df, f'dea_{key}.tsv', f'DE: {key} (positive = {d["up"]})',
+                  caption=f'All quantified proteins (the feature cut is applied by later '
+                          f'steps). {_sign_note(d)}',
+                  info=_de_table_info(d, list(cov_frame.columns), p['p_adjust']))
         n_sig[key] = int((df['adj.P.Val.cond'] < 0.05).sum()) if 'adj.P.Val.cond' in df else None
     opt.write_json(ctx.path('contrasts.json'), {
         'keys': list(dea), 'scheme': p['dea_scheme'], 'reference_condition': reference or '',
         'conditions': conditions, 'batches': batches, 'involved': involved,
-        'design_terms': list(cov_frame.columns), 'extra_covariates': extra_cols})
+        'design_terms': list(cov_frame.columns), 'extra_covariates': extra_cols,
+        'directions': directions})
     print(f'  {len(dea)} comparison(s)'
           + (': ' + ', '.join(f'{k} ({v} at adj.P < 0.05)' for k, v in n_sig.items())
              if dea else ''))
@@ -1520,14 +1624,44 @@ def _run_enrich_r(ctx, mode, df, prefix, universe=None, p=None):
     return rd(os.path.join(work, f'{prefix}_gsea.csv'))
 
 
+def _ora_info(p):
+    if p.get('go_method') == 'gprofiler':
+        return ('Over-representation analysis by g:Profiler: is a term more common among the '
+                'selected proteins than expected?\n'
+                'p_value: g:SCS-adjusted p; term_size: proteins annotated with the term; '
+                'intersection_size: selected proteins with the term; precision / recall: '
+                'intersection over the query / over the term.')
+    return ('Over-representation analysis: is a term more common among the selected '
+            'proteins than among all quantified proteins (the universe)?\n'
+            'GeneRatio: selected proteins annotated with the term / selected proteins with any '
+            'annotation. BgRatio: the same for the universe. Count: selected proteins with the '
+            'term.\n'
+            'pvalue: hypergeometric test; p.adjust: Benjamini-Hochberg across terms; qvalue: '
+            'Storey q-value. geneID: the selected proteins with the term.')
+
+
+def _gsea_info(d, p):
+    rank = ('the moderated t statistic' if p.get('rank_by') == 't'
+            else 'sign(fold change) × -log10 p')
+    return (f'Gene-set enrichment: proteins are ranked by {rank}, from {d["up"]} at the top '
+            f'to {d["down"]} at the bottom.\n'
+            'enrichmentScore: running-sum statistic of the set along the ranking; NES: that '
+            'score normalised for set size (> 0: set concentrated at the top, < 0: at the '
+            'bottom). setSize: proteins in the set.\n'
+            'pvalue: permutation p; p.adjust: Benjamini-Hochberg across sets. '
+            'core_enrichment: the leading-edge proteins that drive the score.')
+
+
 def step_enrich(ctx):
     p = ctx.params
     universe = list(_qcmat(ctx).columns)
     kept = _kept_proteins(ctx, universe)
+    dirs = _directions(ctx)
     out = {}
     for key, ldf in _dea_tables(ctx, kept).items():
         if 'Coef.cond' not in ldf.columns:
             continue
+        d = dirs.get(key) or _direction(key)
         try:
             if p['analysis'] == 'gsea':
                 if p['rank_by'] == 't' and 't.cond' in ldf:
@@ -1539,7 +1673,10 @@ def step_enrich(ctx):
                                     pd.DataFrame({'gene': ldf.index, 'score': score.values}),
                                     f'gsea_{key}')
                 if not res.empty:
-                    ctx.table(res, f'gsea_{key}.tsv', f'GSEA: {key}', index=False)
+                    ctx.table(res, f'gsea_{key}.tsv', f'GSEA {p["database"]}: {key}', index=False,
+                              caption=f'NES > 0: the set is enriched among proteins {d["up"]}; '
+                                      f'NES < 0: among proteins {d["down"]}.',
+                              info=_gsea_info(d, p))
                 out[key] = {'sets': int(len(res))}
                 print(f'  {key}: {len(res)} enriched sets')
                 continue
@@ -1566,8 +1703,13 @@ def step_enrich(ctx):
             continue
         for side, df in (('up', eu), ('down', ed)):
             if not df.empty:
-                ctx.table(df, f'enrich_{key}_{side}.tsv', f'{p["database"]} {side}: {key}',
-                          index=False)
+                ctx.table(df, f'enrich_{key}_{side}.tsv',
+                          f'{p["database"]} {side}: {key}, {d[side]}', index=False,
+                          caption=f'Terms over-represented among the proteins {d[side]} '
+                                  f'(log2 FC {">" if side == "up" else "<"} '
+                                  f'{"" if side == "up" else "-"}{p["fc_min"]:g}, p < '
+                                  f'{p["pval_thresh"]:g}).',
+                          info=_ora_info(p))
         out[key] = {'up': int(len(eu)), 'down': int(len(ed)), 'genes_up': int(len(up)),
                     'genes_down': int(len(down))}
         print(f'  {key}: {len(up)} up / {len(down)} down proteins -> '
@@ -1608,7 +1750,13 @@ def step_cluster_profiles(ctx):
     table.index.name = 'Protein.Group'
     ctx.table(table, 'clusters.csv', 'Proteins, z-scored condition means and clusters')
     ctx.plot(lambda: plot_cluster_profiles(z, clusters, order), 'cluster_profiles.png',
-             'Cluster profiles')
+             'Cluster profiles',
+             info=f'Proteins significant (adj. p < {p["adj_p"]}) in any comparison, clustered '
+                  f'by their condition profile ({p["method"]}, k = {p["k"]}).\n'
+                  f'x: condition. y: the protein\'s mean abundance in each condition ({label} '
+                  'matrix) as a z-score across conditions: 0 is the protein\'s mean over the '
+                  'conditions, ±1 one standard deviation. Grey: single proteins; coloured: '
+                  'the cluster mean.')
     ctx.summary = {'proteins': len(sig), 'matrix': label,
                    'sizes': {str(k): int(v) for k, v in clusters.value_counts().sort_index().items()}}
 
@@ -1758,7 +1906,11 @@ def step_rna_corr(ctx):
                  caption='Each shared condition\'s mean minus the mean of the other shared '
                          'conditions\' means (log2), per gene.')
         ctx.plot(lambda: rna.plot_fc_summary(stats, m), 'rna_condition_fc_summary.png',
-                 'Condition fold-change correlation')
+                 'Condition fold-change correlation',
+             info='One pair of bars per shared condition: the correlation over genes between '
+                  'the protein and the RNA fold change (that condition against the mean of the '
+                  'other shared conditions, log2). Left bar: all genes; right bar: genes with '
+                  '|log2 FC| ≥ 1 in either modality.')
         summary['condition_fc'] = {c: round(float(v), 3) for c, v in stats['r_all'].items()}
         print('  condition FC: ' + ', '.join(f'{c} {v:.2f}' for c, v in stats['r_all'].items()))
     else:
@@ -1857,19 +2009,23 @@ def step_rna_de(ctx):
         tables = run_rna_limma(expr, cond, weights, mode, p['p_adjust'], ctx.subdir('work'),
                                rscript=ctx.rscript)
     n_sig = {}
+    rdirs = {k: _direction(k, weights.get(k)) for k in tables}
     for key, t in tables.items():
         t.index.name = 'gene'
-        ctx.table(t, f'rna_dea_{key}.tsv', f'RNA DE: {key}',
+        ctx.table(t, f'rna_dea_{key}.tsv', f'RNA DE: {key} (positive = {rdirs[key]["up"]})',
                   caption=('DESeq2 (Wald test; t is the Wald statistic, AveExpr the log2 mean '
                            'normalised count)' if mode == 'deseq2' else f'limma ({mode})')
-                  + '; log2FC is the log2 fold change.')
+                  + f'; log2FC is the log2 fold change. {_sign_note(rdirs[key], "log2FC")}')
         sig = t['adj.P.Val'] < 0.05
         n_sig[key] = {'up': int((sig & (t['log2FC'] > 0)).sum()),
                       'down': int((sig & (t['log2FC'] < 0)).sum())}
     opt.write_json(ctx.path('rna_contrasts.json'),
                    {'keys': list(tables), 'weights': weights, 'conditions': conds,
                     'dropped': dropped, 'mode': mode})
-    ctx.plot(lambda: rna.plot_rna_volcanoes(tables), 'rna_volcano.png', 'RNA volcano plots')
+    ctx.plot(lambda: rna.plot_rna_volcanoes(tables), 'rna_volcano.png', 'RNA volcano plots',
+             info='One panel per comparison. x: log2 fold change of the gene; y: -log10 '
+                  'unadjusted p-value. Coloured: adj. p < 0.05.\n'
+                  + '\n'.join(f'{k}: {_sign_note(d, "log2FC")}' for k, d in rdirs.items()))
     print('  ' + ', '.join(f'{k}: {v["up"]} up / {v["down"]} down' for k, v in n_sig.items())
           + ' (adj. p < 0.05)')
 
@@ -1894,7 +2050,10 @@ def step_rna_de(ctx):
                                                                    'score': score.to_numpy()}),
                                         f'rna_gsea_{key}', p=ep)
                     if not res.empty:
-                        ctx.table(res, f'rna_gsea_{key}.tsv', f'RNA GSEA: {key}', index=False)
+                        ctx.table(res, f'rna_gsea_{key}.tsv', f'RNA GSEA: {key}', index=False,
+                                  caption=f'NES > 0: enriched among genes {rdirs[key]["up"]}; '
+                                          f'NES < 0: among genes {rdirs[key]["down"]}.',
+                                  info=_gsea_info(rdirs[key], ep))
                     enrich[key] = {'sets': int(len(res))}
                     continue
                 up, down = rna.ora_lists(t, ep['pval_thresh'], ep['fc_min'], ep['fc_max'])
@@ -1913,7 +2072,10 @@ def step_rna_de(ctx):
             for side, df in (('up', eu), ('down', ed)):
                 if not df.empty:
                     ctx.table(df, f'rna_enrich_{key}_{side}.tsv',
-                              f'RNA {ep["database"]} {side}: {key}', index=False)
+                              f'RNA {ep["database"]} {side}: {key}, {rdirs[key][side]}',
+                              index=False, info=_ora_info({}),
+                              caption=f'Terms over-represented among the genes '
+                                      f'{rdirs[key][side]}.')
             enrich[key] = {'up': int(len(eu)), 'down': int(len(ed)),
                            'genes_up': int(len(up)), 'genes_down': int(len(down))}
             print(f'  {key}: {len(up)} up / {len(down)} down genes -> {len(eu)} / {len(ed)} terms')
@@ -1967,7 +2129,10 @@ def step_growth_rate(ctx):
     fits = pd.read_csv(ctx.inp('turnover', 'turnover_fits.tsv'), sep='\t')
     est = estimate_growth_rate(fits, by_condition=ctx.params['by_condition'])
     ctx.table(est, 'growth_rate_estimate.tsv', 'Growth rate estimate', index=False)
-    ctx.plot(lambda: plot_growth_rate_fit(fits, est), 'growth_rate_fit.png', 'Growth rate fit')
+    ctx.plot(lambda: plot_growth_rate_fit(fits, est), 'growth_rate_fit.png', 'Growth rate fit',
+             info='x: turnover rate k of each protein (fraction new over time; units: 1 / time '
+                  'unit of the pulse). The fitted mixture\'s lowest component estimates the '
+                  'growth (dilution) rate shared by stable proteins; Td: doubling time.')
     ctx.summary = {r['condition']: {'growth_rate': float(r['growth_rate']),
                                     'doubling_time': float(r['doubling_time'])}
                    for _, r in est.iterrows()}
@@ -1995,7 +2160,10 @@ def step_turnover_rates(ctx):
                            min_points=tp['min_points'], **growth)
     ctx.table(rates, 'turnover_rates.tsv', 'Synthesis and degradation rates', index=False)
     ctx.plot(lambda: plot_synthesis_degradation(rates), 'synthesis_degradation.png',
-             'Synthesis and degradation')
+             'Synthesis and degradation',
+             info='Left: distribution of protein degradation half-lives (log10 time units). '
+                  'Right: degradation rate k_deg against synthesis rate k_syn (abundance units '
+                  'per time unit), one point per protein, by condition.')
     conds = sorted(fits['condition'].dropna().unique())
     ref = (opt.read_json(ctx.inp('turnover', 'turnover.json'), {}) or {}).get(
         'reference_condition')
@@ -2032,7 +2200,10 @@ def plot_step_quantities(ctx):
         pcadf = pcadf[_kept_proteins(ctx, pcadf.columns).intersection(pcadf.columns)]
     ctx.fig(plot_quan_boxplots(_long_from_matrix(pcadf, samples), quan_cols=['PG.MaxLFQ'],
                                figsize=(9, max(4, 0.25 * len(samples) + 1))),
-            'quantities.png', 'PG.MaxLFQ per sample')
+            'quantities.png', 'PG.MaxLFQ per sample',
+            info='x: PG.MaxLFQ, the DIA-NN protein group quantity, as a natural log (one box '
+                 'per sample over its measured proteins; box: quartiles, line: median). '
+                 'Colour: batch|condition.')
 
 
 def _pg_counts(ctx):
@@ -2044,12 +2215,15 @@ def _pg_counts(ctx):
 
 def plot_step_pg_counts(ctx):
     long, _ = _pg_counts(ctx)
-    ctx.fig(plot_pg_counts(long)[0], 'pg_counts.png', 'Protein groups per sample')
+    ctx.fig(plot_pg_counts(long)[0], 'pg_counts.png', 'Protein groups per sample',
+            info='Number of protein groups with a quantity (PG.MaxLFQ > 0) in each run.')
 
 
 def plot_step_pg_hist(ctx):
     _, counts = _pg_counts(ctx)
-    ctx.fig(plot_pg_hist(counts), 'pg_hist.png', 'Protein group count distribution')
+    ctx.fig(plot_pg_hist(counts), 'pg_hist.png', 'Protein group count distribution',
+            info='One panel per batch. x: protein groups quantified in a run; y: number of '
+                 'runs with that many.')
 
 
 def plot_step_id_depth(ctx):
@@ -2064,13 +2238,19 @@ def plot_step_id_depth(ctx):
     ctx.fig(plot_id_depth_by_condition(counts, kind=ctx.params['kind'], conditions=conds),
             'id_depth.png', 'ID depth by condition',
             caption='Protein groups and peptides per sample; Kruskal-Wallis p across '
-                    'conditions.')
+                    'conditions.',
+            info='One point per sample, grouped by condition. The p-value (Kruskal-Wallis '
+                 'test) asks whether identification depth differs between conditions; a small '
+                 'p means some conditions are measured more deeply, which can bias '
+                 'missingness and fold changes.')
 
 
 def plot_step_missingness(ctx):
     pcadf, samples = _qcmat(ctx), _samples(ctx)
     ctx.fig(plot_missingness_heatmap(pcadf, samples.set_index('RunID')['Condition']),
-            'missingness.png', 'Missingness heatmap')
+            'missingness.png', 'Missingness heatmap',
+            info='Rows: samples, grouped by condition. Columns: protein groups, from most '
+                 'to least often measured. Dark: measured; white: missing.')
 
 
 def plot_step_missing_vs_intensity(ctx):
@@ -2079,17 +2259,25 @@ def plot_step_missing_vs_intensity(ctx):
     ctx.fig(fig if hasattr(fig, 'savefig') else plt.gcf(), 'missing_vs_intensity.png',
             'Missingness vs intensity',
             caption='Proteins missing more often at low intensity suggest missing-not-at-'
-                    'random values (detection limit).')
+                    'random values (detection limit).',
+            info='x: number of samples in which the protein is missing. y: median of its '
+                 'measured values (natural log).')
 
 
 def plot_step_cv(ctx):
     pcadf, samples = _qcmat(ctx), _samples(ctx)
     ctx.fig(plot_cv(pcadf, samples.set_index('RunID')['Condition']), 'cv.png',
-            'CV per condition')
+            'CV per condition',
+            info='CV (%): coefficient of variation, the standard deviation over the mean of a '
+                 'protein\'s linear-scale quantity in the samples of one condition (proteins '
+                 'measured in at least 2). Violins: the distribution over proteins; the bar '
+                 'and label: its median. Lower is more reproducible.')
 
 
 def plot_step_rank_abundance(ctx):
-    ctx.fig(plot_rank_abundance(_qcmat(ctx)), 'rank_abundance.png', 'Rank abundance')
+    ctx.fig(plot_rank_abundance(_qcmat(ctx)), 'rank_abundance.png', 'Rank abundance',
+            info='x: proteins ranked from most to least abundant. y: mean log10 quantity over '
+                 'the samples where measured (1 unit = tenfold).')
 
 
 def plot_step_sample_corr(ctx):
@@ -2101,19 +2289,28 @@ def plot_step_sample_corr(ctx):
         mat, label = _qcmat(ctx), 'QC matrix'
     ctx.fig(plot_sample_corr(mat, samples.set_index('RunID')['Condition'],
                              title=f'Sample correlation ({label})'),
-            'sample_corr.png', f'Sample correlation ({label})')
+            'sample_corr.png', f'Sample correlation ({label})',
+            info='Pearson correlation of the log abundances of every pair of samples, over '
+                 'the proteins both have. Samples are grouped by condition (colour bar); '
+                 'replicates should form bright blocks.')
 
 
 def plot_step_runs_per_protein(ctx):
     sel = _selection_matrix(_qcmat(ctx), _samples(ctx), ctx.per_channel)
-    ctx.fig(plot_runs_per_protein(sel), 'runs_per_protein.png', 'Runs per protein')
+    ctx.fig(plot_runs_per_protein(sel), 'runs_per_protein.png', 'Runs per protein',
+            info='x: number of runs in which a protein is measured; y: number of proteins. '
+                 'Lines: median and quartiles.')
 
 
 def plot_step_quant_qc(ctx):
     pcadf = _qcmat(ctx)
     quant, _ = _quant(ctx)
     ctx.fig(plot_truth_vs_imputed(pcadf.fillna(0), quant.reindex(columns=pcadf.columns)),
-            'quantification_qc.png', 'QC matrix vs quantification')
+            'quantification_qc.png', 'QC matrix vs quantification',
+            info='One point per sample and protein. x ("Original"): the measured value in the '
+                 'QC matrix (DIA-NN PG.MaxLFQ, natural log; 0 where missing). y ("Imputed"): '
+                 'the value the quantification step gives it. Points on the dashed y = x line '
+                 'agree; the column at x = 0 are values the quantification filled in.')
 
 
 def _plot_matrices(ctx):
@@ -2129,7 +2326,12 @@ def plot_step_pca(ctx):
     samples, mat, _, label, run_labels = _plot_matrices(ctx)
     ret = plot_pca_3d(mat, sorted(samples['Batch'].unique()), sorted(samples['Condition'].unique()),
                       {}, run_labels=run_labels, title=f'PCA ({label})')
-    ctx.fig(ret, 'pca.png', f'PCA, {label}')
+    ctx.fig(ret, 'pca.png', f'PCA, {label}',
+            info=f'Principal component analysis of the samples ({label} matrix, kept proteins). '
+                 'PC0, PC1, PC2: the first three components (directions of greatest variation; '
+                 'the axis values are arbitrary units). The three panels show the same '
+                 'positions coloured by batch|condition, by the sample\'s mean abundance, and '
+                 'by its number of measured (non-missing) proteins.')
 
 
 def plot_step_mds(ctx):
@@ -2148,7 +2350,11 @@ def plot_step_mds(ctx):
                         title=f'SE-weighted MDS ({label})'),
             'mds.png', f'SE-weighted MDS, {label}',
             caption='Distances approximate the leading z-statistic between samples, using '
-                    'limpa standard errors.')
+                    'limpa standard errors.',
+            info='Multidimensional scaling: samples placed so that their distances match their '
+                 'differences. "Leading z-statistic": for each pair of samples, the typical '
+                 'size of the largest per-protein differences, each divided by its standard '
+                 'error. Percentages: share of the variation shown by each dimension.')
 
 
 def _plot_de(ctx):
@@ -2159,32 +2365,74 @@ def _plot_de(ctx):
     return tables
 
 
+def _signed_titles(ctx, tables):
+    """*tables* keyed '{key}\n+: {what a positive fold change means}'."""
+    dirs = _directions(ctx)
+    return {f'{k}\n+: {(dirs.get(k) or _direction(k))["up"]}': v for k, v in tables.items()}
+
+
+def _sign_lines(ctx, keys, what):
+    dirs = _directions(ctx)
+    return '\n'.join(f'{k}: {_sign_note(dirs.get(k) or _direction(k), what)}' for k in keys)
+
+
 def plot_step_volcano(ctx):
     p = ctx.params
+    dirs = _directions(ctx)
     for key, ldf in _plot_de(ctx).items():
+        d = dirs.get(key) or _direction(key)
         ctx.plot(lambda: plot_volcano(ldf, coef_col='Coef.cond', pval_col='P.value.cond',
                                       title=key, xlim=(-p['volcano_xlim'], p['volcano_xlim']),
-                                      ylim=(-1, p['volcano_ylim'])),
-                 f'volcano_{key}.png', f'Volcano: {key}')
+                                      ylim=(-1, p['volcano_ylim']),
+                                      xlabel=f'Coef.cond (ln FC); > 0: {d["up"]}'),
+                 f'volcano_{key}.png', f'Volcano: {key}',
+                 caption=f'Right: {d["up"]}; left: {d["down"]}.',
+                 info='x: Coef.cond, the fold change of this comparison as a natural log '
+                      '(ln 2 = 0.69 is a two-fold change). '
+                      f'{_sign_note(d, "x")}\n'
+                      'y: -log10 of the unadjusted moderated t-test p-value (2 is p = 0.01, '
+                      '3 is p = 0.001). Points outside the axis limits (step settings) are '
+                      'not shown.')
 
 
 def plot_step_pval_hist(ctx):
-    ctx.fig(plot_pval_hist(_plot_de(ctx)), 'pval_hist.png', 'P-value histograms')
+    ctx.fig(plot_pval_hist(_plot_de(ctx)), 'pval_hist.png', 'P-value histograms',
+            info='One panel per comparison: the distribution of unadjusted p-values over '
+                 'proteins (40 bins from 0 to 1; y: proteins per bin).\n'
+                 'Proteins with no change give a flat floor; real changes add a peak near 0. '
+                 'A peak near 1 or a hump in the middle suggests a mis-specified model (for '
+                 'example a missing covariate).')
 
 
 def plot_step_ma(ctx):
     quant, _ = _quant(ctx)
-    ctx.fig(plot_ma(_plot_de(ctx), quant.mean(), ctx.params['adj_p']), 'ma.png', 'MA plots')
+    tables = _plot_de(ctx)
+    ctx.fig(plot_ma(_signed_titles(ctx, tables), quant.mean(), ctx.params['adj_p']), 'ma.png',
+            'MA plots',
+            info='x: mean log2 abundance of the protein over all samples (the quantified '
+                 'matrix).\n'
+                 'y: log2 fold change of the comparison (Coef.cond / ln 2). Red: significant '
+                 f'with log2 FC > 0, blue: significant with log2 FC < 0 (adj. p < '
+                 f'{ctx.params["adj_p"]}).\n' + _sign_lines(ctx, tables, 'log2 FC'))
 
 
 def plot_step_se_trend(ctx):
     quant, _ = _quant(ctx)
-    ctx.fig(plot_se_trend(_plot_de(ctx), quant.mean()), 'se_trend.png', 'SE vs abundance')
+    ctx.fig(plot_se_trend(_plot_de(ctx), quant.mean()), 'se_trend.png', 'SE vs abundance',
+            info='x: mean log2 abundance of the protein over all samples.\n'
+                 'y: standard error of its log2 fold change in this comparison. The red line '
+                 'is the median in 20 abundance bins: low-abundance proteins are usually '
+                 'less precise, which the moderated test takes into account.')
 
 
 def plot_step_de_overlap(ctx):
     ctx.fig(plot_de_overlap(_plot_de(ctx), ctx.params['adj_p']), 'de_overlap.png',
-            'DE overlap')
+            'DE overlap',
+            info=f'Proteins significant (adj. p < {ctx.params["adj_p"]}, either direction) in '
+                 'each comparison.\n'
+                 'Bars: proteins significant in exactly the comparisons marked by the black '
+                 'dots below (connected dots: shared by several). Row labels: comparison '
+                 '(proteins significant in it).')
 
 
 def plot_step_de_heatmap(ctx):
@@ -2208,7 +2456,13 @@ def plot_step_de_heatmap(ctx):
     ctx.fig(plot_de_heatmap(mat, samples.set_index('RunID')['Condition'], top,
                             title=f'Top {len(top)} DE proteins ({note}, {label})',
                             labels=labels),
-            'de_heatmap.png', 'Top DE heatmap')
+            'de_heatmap.png', 'Top DE heatmap',
+            info=f'Rows: the {len(top)} proteins with the smallest adjusted p in any '
+                 f'comparison ({note}), clustered by the correlation of their profiles. '
+                 'Columns: samples, grouped by condition (colour bar on top).\n'
+                 f'Colour: the protein\'s abundance ({label} matrix) as a z-score across '
+                 'samples, so red is above and blue below that protein\'s own mean (in '
+                 'standard deviations); colours compare samples within a row, not proteins.')
 
 
 def plot_step_enrich_dot(ctx):
@@ -2226,21 +2480,49 @@ def plot_step_enrich_dot(ctx):
         elif not gsea and isinstance(res, dict):
             for side in ('up', 'down'):
                 if not res.get(f'genes_{side}', 1):
-                    notes[f'enrich_{key}_{side}'] = f'no {side}-regulated proteins'
+                    notes[f'enrich_{key}_{side}'] = 'no proteins pass the cutoffs'
     for f in sorted(os.listdir(d)):
         if f.endswith('.tsv') and (f.startswith('enrich_') or f.startswith('gsea_')) \
                 and f[:-4] not in names:
             names.append(f[:-4])
-    tables = {}
+    dirs = _directions(ctx) if ctx.has('de') else {}
+
+    def _title(n):
+        side = None
+        key = n[len('gsea_'):] if n.startswith('gsea_') else n[len('enrich_'):]
+        if n.startswith('enrich_'):
+            key, _, side = key.rpartition('_')
+        dd = dirs.get(key) or _direction(key)
+        if side in ('up', 'down'):
+            return f'{key} {side}\nproteins {dd[side]}'
+        return f'{key}\nNES > 0: {dd["up"]}'
+
+    tables, titled = {}, {}
     for n in names:
         f = os.path.join(d, f'{n}.tsv')
-        tables[n] = pd.read_csv(f, sep='\t') if os.path.exists(f) else pd.DataFrame()
+        t = _title(n)
+        tables[t] = pd.read_csv(f, sep='\t') if os.path.exists(f) else pd.DataFrame()
+        if n in notes:
+            titled[t] = notes[n]
     if not tables:
-        notes[''] = 'No DE comparisons were enriched'
+        titled[''] = 'No DE comparisons were enriched'
+    x = 'NES (normalised enrichment score)' if gsea else 'gene ratio'
+    info = (f'One panel per list: the top {ctx.params["top_n"]} terms by adjusted p. Panel '
+            'titles name the comparison and which proteins the list holds'
+            + (' (an "up" list: proteins with a positive fold change; "down": negative).'
+               if not gsea else ' (for GSEA, what a positive NES means).') + '\n'
+            + (f'x: {x}; > 0: the set is concentrated at the top of the ranking (the '
+               'proteins named in the panel title), < 0: at the bottom (the opposite side).'
+               if gsea else
+               f'x: {x}, the fraction of the list\'s annotated proteins that carry the term.')
+            + '\nDot size: proteins in the list with the term' + (' (set size for GSEA)' if gsea
+                                                                   else '')
+            + '. Colour: -log10 adjusted p (brighter / yellow is more significant).')
     items = list(tables.items())
     for i in range(0, max(len(items), 1), 8):
-        ctx.fig(plot_enrich_dot(dict(items[i:i + 8]), ctx.params['top_n'], notes),
-                f'enrich_dot{"" if i == 0 else f"_{i // 8 + 1}"}.png', 'Enrichment dot plot')
+        ctx.fig(plot_enrich_dot(dict(items[i:i + 8]), ctx.params['top_n'], titled),
+                f'enrich_dot{"" if i == 0 else f"_{i // 8 + 1}"}.png', 'Enrichment dot plot',
+                info=info)
 
 
 def _rna_de_tables(ctx):
@@ -2299,9 +2581,20 @@ def plot_step_rna_de_overlap(ctx):
                                             'same_direction']),
               'de_shared_genes.tsv', 'Genes DE in both', index=False)
     ctx.plot(lambda: rna.plot_de_overlap_summary(summary, crit), 'de_overlap_rna.png',
-             'DE genes: protein vs RNA')
+             'DE genes: protein vs RNA',
+             info=f'Left: per comparison and direction, genes DE ({crit}) in the protein data '
+                  'only, in both, or in the RNA only (among genes measured in both). "up" / '
+                  '"down" follow the sign of the fold change: '
+                  + '; '.join(f'{k} up = {(_directions(ctx).get(k) or _direction(k))["up"]}'
+                              for k in keys)
+                  + '.\nRight: log2 odds ratio of the overlap (Fisher\'s exact test); > 0: '
+                  'more shared genes than chance.')
     ctx.plot(lambda: rna.plot_de_fc_scatter(pairs, p['method']), 'de_fc_rna.png',
-             'DE fold changes: protein vs RNA')
+             'DE fold changes: protein vs RNA',
+             info='One panel per comparison, one point per gene measured in both. x: RNA log2 '
+                  'fold change; y: protein log2 fold change (same comparison, same sign). '
+                  'Colour: where the gene is DE. Points along the diagonal change alike in '
+                  'both.\n' + _sign_lines(ctx, keys, 'log2 FC'))
     ctx.plot(lambda: rna.plot_concordance(curves), 'de_concordance_rna.png',
              'Concordance at the top',
              caption='For each k, the fraction of the k smallest-p genes of one modality that '
