@@ -123,13 +123,14 @@ that read it, and independent ones still run.
 | `precursor_filter` | report | q-value filters, log transform |
 | `peptide_filter` | clean | proteotypic, minimum peptides, unmodified, charges |
 | `contaminants` | clean | contaminant protein groups and groups sharing their precursors |
+| `protein_select` *(skipped by default)* | clean | removes protein groups by hand from the data (whole group ids, or any accession in a group): `removed_proteins.csv` |
 | `samples` | clean | samples table (condition, batch, subject, covariates, pulse time, include), overrides, identification counts |
 | `run_filter` | runs | duplicate runs, minimum proteins |
 | `run_cut` | runs | smooth-min / GMM / manual cut on identifications |
 | `qc_matrix` | clean, runs | samples x protein groups matrix (PG.MaxLFQ, missing kept) |
 | `outlier_qc` | qcmat, runs | median correlation and PCA distance (robust z, within condition) |
 | `feature_cut` | qcmat | smooth-min / max missing |
-| `normalize` | clean, qcmat | median, quantile or VSN normalisation of precursor intensities |
+| `normalize` | clean, qcmat | median, quantile or VSN normalisation of precursor intensities, or cell-size rulers for single cells (see [References](#references)) |
 | `quant` | clean, qcmat | limpa `dpcQuant`, or PG.MaxLFQ + KNN / iterative imputation (sensitivity checks) |
 | `de_fit` | qcmat, quant | limpa `dpcDE` (limma for imputed matrices): pairwise / reference / vs-mean / custom contrasts, subject blocking, sample covariates, `treat`, p-adjust method, minimum observations |
 | `correct` | quant (de) | regress batch / missingness / covariates out (coefficients from the DE fit, or its own regression), SEs propagated |
@@ -142,12 +143,69 @@ that read it, and independent ones still run.
 
 Plot steps (`plot_ids`, `plot_quantities`, `plot_pg_counts`, `plot_pg_hist`,
 `plot_id_depth`, `plot_missingness`, `plot_missing_vs_intensity`, `plot_cv`,
-`plot_rank_abundance`, `plot_sample_corr`, `plot_runs_per_protein`,
+`plot_rank_abundance`, `plot_sample_corr`, `plot_runs_per_protein`, `plot_id_overlap`,
 `plot_quant_qc`, `plot_pca`, `plot_mds`, `plot_volcano`, `plot_pval_hist`,
 `plot_ma`, `plot_se_trend`, `plot_de_overlap`, `plot_de_heatmap`,
 `plot_enrich_dot`, `plot_rna_de_overlap`, `plot_rna_go_overlap`) draw from the node they hang off: a PCA under the
 quantification shows the uncorrected matrix, under the correction the
 corrected one.
+
+`plot_id_overlap` (default under the feature cut) shows the protein groups and
+precursors shared between runs and between conditions (a condition's set: the
+union of its runs), before the QC cuts (every run) and after them (kept runs,
+proteins kept by the feature cut). Cell (row, column) is the fraction of the
+column's identifications also identified in the row, so a shallow run's set
+sits mostly inside a deep run's but not the reverse. `overlap_conditions.csv`
+has the condition numbers (level, stage, row, column, shared, fraction, n_row,
+n_column). Per run, `overlap_runs_summary.csv` gives its identifications and
+the median fraction of them found in the other runs (all, same condition,
+other conditions) and of theirs it finds. The full run x run matrices of
+shared counts (diagonal: each run's count) are in
+`overlap_runs_<level>_<stage>.parquet`. Up to 150 runs there is also the
+per-pair `overlap_runs.csv` and the heatmaps label every run. Above 150 runs the
+pair table is left out, since it has 4·n² rows, and the heatmaps show
+condition strips and a dark strip for dropped runs instead of labels. The step
+reads the report once per level and handles 1000 runs (33M report rows) in
+about 15 s. `processing.id_incidence` / `overlap_from_incidence` (or
+`id_overlap` in one call) compute the numbers.
+
+**Selectable plots (hit maps).** Plots that draw one mark per run or protein
+group save a `<plot>.hits.json` next to the PNG (its manifest entry names it
+under `hits`): where each run (named as in the samples table; multiplexed: the
+MS run, labelled with the channel sample) or protein group sits, in pixels of
+the PNG. Points are listed one by one; heatmaps and bar / box charts as a box
+with their row and column ids. Axes that open a table are listed too. The
+autodiann UI lays a layer over the image from it, so runs and proteins can be
+picked from plots. Tagged: `plot_ids`, `plot_quantities`, `plot_pg_counts`,
+`plot_id_depth`, `plot_missingness`, `plot_missing_vs_intensity`,
+`plot_rank_abundance`, `plot_sample_corr`, the run heatmaps of
+`plot_id_overlap`, `plot_pca`, `plot_mds`, `plot_volcano`, `plot_ma`,
+`plot_se_trend`, `plot_de_heatmap`, and the plots of `outlier_qc` and
+`feature_cut`. Plotting code tags what it draws with `proteomeio.hits`
+(`tag_points`, `points` for an invisible tagged scatter, `tag_grid`,
+`tag_bands`, `tag_axis`). The tags are plain attributes and do nothing
+outside `stages._save_fig`. Tables of runs or proteins record their id column
+(`item` in the manifest), so their rows can be selected too.
+
+`plot_pca` also writes `pca_loadings.csv` (each protein's weight in PC0–PC2) and
+`plot_mds` writes `mds_loadings.csv`. MDS has no loadings, so that table holds
+each protein's correlation across samples with each dimension. Their axes are
+tagged to open these tables.
+
+**Manual feature cuts.** The Feature cut step takes `drop_proteins`, which are
+always left out, and `only_proteins`, a hand-picked set that replaces the
+automatic cut. `drop_proteins` still applies to the hand-picked set.
+`feature_cut_mode: none` applies only these lists. `proteins.csv` gives each
+protein's `reason`: automatic cut, dropped by hand, or not in the chosen set.
+Like the automatic cut, these lists decide what later steps show and test for
+enrichment. Quantification and the DE fit still use every QC-passed protein.
+To take proteins out of the data itself (contaminants the FASTA does not tag,
+proteins that should not be there), use **Manual protein removal**
+(`protein_select`), which comes right after contaminant removal. It has
+`drop_proteins`, `only_proteins` and `match`. With `group`, ids are whole
+`Protein.Group` ids. With `member`, any accession in a group matches. Every
+precursor of the removed groups leaves the report, so later steps run without
+them, including run counts, normalisation, quantification and the DE fit.
 
 ### RNA alongside the proteins
 
@@ -1003,3 +1061,21 @@ wrappers. They do not need to be invoked directly.
 | `limma_multicond.r` | `run_limma_multicond` *(deprecated)* | Each-vs-mean multicondition limma (no covariates) |
 | `limma_multicond_cov.r` | `run_limma_multicond_cov` *(deprecated)* | Multicondition + covariates, reference level — replaced by `limpa_pipeline.r` |
 | `imputes.r` | `r_impute` *(deprecated)* | MinDet, random forest, and SoftImpute methods |
+
+---
+
+## References
+
+**Cell-size ruler normalisation** (`normalize` step, method `size_rulers`) follows
+the approach of Lanz et al. (2023): each single cell's size is estimated from
+proteins whose concentration changes most with cell size (histones and others),
+and the size effect is removed from every protein with a known slope. The protein
+size slopes in `data/lanz2022_size_slopes.csv` are the mean protein slopes from
+Lanz et al. (2022), Table S1 (primary lung fibroblasts, HLF, and hTERT RPE-1 cells).
+
+- Lanz MC, Fuentes Valenzuela L, Elias JE, Skotheim JM. Cell size contributes to
+  single-cell proteome variation. *J Proteome Res* 22(12):3773–3779 (2023).
+  [doi:10.1021/acs.jproteome.3c00441](https://doi.org/10.1021/acs.jproteome.3c00441)
+- Lanz MC, Zatulovskiy E, Swaffer MP, et al. Increasing cell size remodels the
+  proteome and promotes senescence. *Mol Cell* 82(17):3255–3269.e8 (2022).
+  [doi:10.1016/j.molcel.2022.07.017](https://doi.org/10.1016/j.molcel.2022.07.017)

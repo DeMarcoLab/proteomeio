@@ -24,6 +24,7 @@ import os
 import shutil
 import time
 import traceback
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -33,16 +34,18 @@ import matplotlib.pyplot as plt
 
 try:
     from . import options as opt
+    from . import hits
     from .processing import (
         fromreport, cleanreport, remove_contam_precursors, assign_metadata,
         build_pcadf, feature_cut_smooth_min, run_limpa_pipeline,
         run_id_counts, run_cut_smooth_min, run_cut_gmm,
         limma_covariate_correct, propagate_batch_correction_se, run_limpa_mds,
-        go_enrichment, go_enrichment_clusterprofiler,
+        go_enrichment, go_enrichment_clusterprofiler, id_incidence, overlap_from_incidence,
         detect_channels, normalize_to_channel, split_channels, sum_channels_report,
         fraction_new, fit_turnover, compare_turnover, CHANNEL_SEP,
         turnover_rates, compare_rates, estimate_growth_rate,
         knn_impute, iterative_impute, normalize_median, normalize_quantile, normalize_vsn,
+        size_slopes_for, normalize_size_rulers,
         outlier_stats, regress_covariates, parse_contrasts,
     )
     from .plotting import (
@@ -53,7 +56,7 @@ try:
         plot_id_counts, plot_missingness_heatmap, plot_cv, plot_rank_abundance,
         plot_sample_corr, plot_pval_hist, plot_ma, plot_se_trend, plot_de_overlap,
         plot_de_heatmap, plot_enrich_dot, plot_norm_compare, plot_outliers,
-        plot_cluster_profiles,
+        plot_cluster_profiles, plot_cell_sizes, plot_id_overlap, OVERLAP_LABEL_MAX,
     )
     from .impute_plots import (plot_truth_vs_imputed, plot_runs_per_protein,
                                plot_missingness_vs_median)
@@ -64,16 +67,18 @@ except ImportError:
     import sys as _sys
     _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from proteomeio import options as opt  # type: ignore[no-redef]
+    from proteomeio import hits  # type: ignore[no-redef]
     from proteomeio.processing import (  # type: ignore[no-redef]
         fromreport, cleanreport, remove_contam_precursors, assign_metadata,
         build_pcadf, feature_cut_smooth_min, run_limpa_pipeline,
         run_id_counts, run_cut_smooth_min, run_cut_gmm,
         limma_covariate_correct, propagate_batch_correction_se, run_limpa_mds,
-        go_enrichment, go_enrichment_clusterprofiler,
+        go_enrichment, go_enrichment_clusterprofiler, id_incidence, overlap_from_incidence,
         detect_channels, normalize_to_channel, split_channels, sum_channels_report,
         fraction_new, fit_turnover, compare_turnover, CHANNEL_SEP,
         turnover_rates, compare_rates, estimate_growth_rate,
         knn_impute, iterative_impute, normalize_median, normalize_quantile, normalize_vsn,
+        size_slopes_for, normalize_size_rulers,
         outlier_stats, regress_covariates, parse_contrasts,
     )
     from proteomeio.plotting import (  # type: ignore[no-redef]
@@ -84,7 +89,7 @@ except ImportError:
         plot_id_counts, plot_missingness_heatmap, plot_cv, plot_rank_abundance,
         plot_sample_corr, plot_pval_hist, plot_ma, plot_se_trend, plot_de_overlap,
         plot_de_heatmap, plot_enrich_dot, plot_norm_compare, plot_outliers,
-        plot_cluster_profiles,
+        plot_cluster_profiles, plot_cell_sizes, plot_id_overlap, OVERLAP_LABEL_MAX,
     )
     from proteomeio.impute_plots import (  # type: ignore[no-redef]
         plot_truth_vs_imputed, plot_runs_per_protein, plot_missingness_vs_median,
@@ -159,14 +164,23 @@ def _resolve_contam_tag(clean: pd.DataFrame, contam_tag: str):
     return None
 
 
-def _save_fig(obj, path: str) -> None:
-    """Save a matplotlib Figure (or (fig, ...) tuple) to path."""
+def _save_fig(obj, path: str, remap=None):
+    """Save a matplotlib Figure (or (fig, ...) tuple) to path. Returns the
+    name of its hit map (``<name>.hits.json`` beside it, see
+    :mod:`proteomeio.hits`) when it has selectable marks, else None."""
     fig = obj[0] if isinstance(obj, tuple) else obj
     if not hasattr(fig, 'savefig'):
-        return
+        return None
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    fig.savefig(path, bbox_inches='tight', dpi=150)
-    plt.close(fig)
+    try:
+        h = hits.save(fig, path, dpi=150, remap=remap)
+    finally:
+        plt.close(fig)
+    if not h:
+        return None
+    out = os.path.splitext(path)[0] + '.hits.json'
+    hits.write(h, out)
+    return os.path.basename(out)
 
 
 def _map_uniprot_to_symbols(uniprot_cols: list) -> dict:
@@ -506,6 +520,7 @@ class StageContext:
         self.rscript = rscript
         self.plots, self.tables, self.summary, self.skipped = [], [], {}, []
         self.providers = {a: p for a, p in n['providers'].items() if p}
+        self._remap = None
 
     # -- inputs -----------------------------------------------------------------
     def has(self, art):
@@ -565,12 +580,34 @@ class StageContext:
         os.makedirs(p, exist_ok=True)
         return p
 
+    def run_remap(self):
+        """{'run': {sample or RunID: (run of the samples table, label)}} below
+        a QC matrix, so that hit maps name runs as the samples table does
+        (multiplexed: the MS run, labelled with the channel sample)."""
+        if self._remap is None:
+            self._remap = {}
+            if self.has('qcmat'):
+                try:
+                    s = _samples(self)
+                except (OSError, KeyError, ValueError):
+                    return self._remap
+                mx = self.per_channel
+                m = {}
+                for _, r in s.iterrows():
+                    v = (str(r['MS.Run']), str(r['Run'])) if mx else (str(r['Run']), None)
+                    m[str(r['RunID'])] = m[str(r['Run'])] = v
+                self._remap = {'run': m}
+        return self._remap
+
     def fig(self, fig, name, title, caption='', info=''):
         """*info*: what the axes, colours and sizes show, for an expandable
         note in the UI."""
-        _save_fig(fig, self.path(name))
+        h = _save_fig(fig, self.path(name), remap=self.run_remap())
         if os.path.exists(os.path.join(self.dir, name)):
-            self.plots.append({'file': name, 'title': title, 'caption': caption, 'info': info})
+            entry = {'file': name, 'title': title, 'caption': caption, 'info': info}
+            if h:
+                entry['hits'] = os.path.join(os.path.dirname(name), h)
+            self.plots.append(entry)
 
     def plot(self, make, name, title, caption='', info=''):
         """ctx.fig(make(), ...), but a plot that fails is logged and skipped."""
@@ -584,11 +621,18 @@ class StageContext:
             return
         self.fig(fig, name, title, caption=caption, info=info)
 
-    def table(self, df, name, title, index=True, caption='', info=''):
-        """*info*: what the columns mean, for an expandable note in the UI."""
+    def table(self, df, name, title, index=True, caption='', info='', item=None):
+        """*info*: what the columns mean, for an expandable note in the UI.
+        *item*: (kind, column), the column naming a run ('run') or protein
+        group ('protein') per row, so the UI can select rows (column None: the
+        index)."""
         df.to_csv(self.path(name), sep='\t' if name.endswith('.tsv') else ',', index=index)
-        self.tables.append({'file': name, 'title': title, 'caption': caption, 'info': info,
-                            'rows': int(len(df))})
+        entry = {'file': name, 'title': title, 'caption': caption, 'info': info,
+                 'rows': int(len(df))}
+        if item:
+            col = item[1] or (df.index.name if index else None) or '(index)'
+            entry['item'] = {'kind': item[0], 'column': col}
+        self.tables.append(entry)
 
     def manifest(self):
         """Registered plots/tables, plus any other plot or table a helper wrote."""
@@ -929,6 +973,54 @@ def step_contaminants(ctx):
                    'protein_groups': int(clean['Protein.Group'].nunique())}
 
 
+def step_protein_select(ctx):
+    """Protein groups removed by hand from the clean report (every precursor
+    of theirs), before any run counts, normalisation or quantification."""
+    p = ctx.params
+    clean = _clean(ctx)
+    pg = clean['Protein.Group'].astype(str)
+    groups = pd.Index(pg.unique())
+    members = {g: set(g.split(';')) for g in groups} if p['match'] == 'member' else None
+
+    def matching(ids):
+        ids = {str(x) for x in ids}
+        if members is not None:   # a whole group given counts by its accessions
+            ids = {a for x in ids for a in x.split(';') if a}
+            return groups[[bool(ids & members[g]) for g in groups]], \
+                sorted(ids - set().union(*members.values()))
+        return groups[groups.isin(ids)], sorted(ids - set(groups))
+    only, drop = p['only_proteins'], p['drop_proteins']
+    keep, nf_only = matching(only) if only else (groups, [])
+    gone, nf_drop = matching(drop)
+    reason = pd.Series('', index=groups, dtype=object)
+    if only:
+        reason[~groups.isin(keep)] = 'not in the chosen set'
+    reason[groups.isin(gone)] = 'removed by hand'
+    removed = reason[reason != '']
+    out = clean[~pg.isin(removed.index)]
+    if out.empty:
+        raise ValueError('every protein group was removed')
+    not_found = sorted(set(nf_only) | set(nf_drop))
+    if not_found:
+        print(f'  Warning: {len(not_found)} id(s) match no protein group of the report: '
+              f'{not_found[:10]}{" ..." if len(not_found) > 10 else ""}')
+    out.to_parquet(ctx.path('clean.parquet'), index=False)
+    n_prec = pg[pg.isin(removed.index)].groupby(pg).size()
+    t = pd.DataFrame({'Protein.Group': removed.index, 'reason': removed.to_numpy(),
+                      'rows': n_prec.reindex(removed.index).fillna(0).astype(int).to_numpy()})
+    ctx.table(t, 'removed_proteins.csv', 'Protein groups removed', index=False,
+              item=('protein', 'Protein.Group'),
+              info='Every protein group taken out of the data here, why, and how many report '
+                   'rows (precursors x runs) went with it.')
+    print(f'  manual protein removal: {len(groups)} -> {len(groups) - len(removed)} '
+          'protein groups')
+    ctx.summary = {'protein_groups_before': int(len(groups)),
+                   'protein_groups': int(len(groups) - len(removed)),
+                   'removed': int(len(removed))}
+    if not_found:
+        ctx.summary['not_found'] = not_found
+
+
 # ---------------------------------------------------------------------------
 # Steps: runs
 # ---------------------------------------------------------------------------
@@ -981,7 +1073,8 @@ def step_samples(ctx):
     counts['n_quantified'] = quantified
     if unit == 'MS.Run':
         counts = counts.join(clean.drop_duplicates('Run').set_index('Run')[['MS.Run']])
-    ctx.table(counts, 'id_counts.csv', 'Identifications per sample')
+    ctx.table(counts, 'id_counts.csv', 'Identifications per sample',
+              item=('run', 'MS.Run' if unit == 'MS.Run' else None))
 
     runs = run_id_counts(clean, run_col=unit, qval=p['id_qval'], pg_qval=p['id_qval'])
     runs['n_quantified'] = (counts.groupby(unit)['n_quantified'].max() if unit == 'MS.Run'
@@ -1008,7 +1101,7 @@ def step_samples(ctx):
     if missing:
         print(f'  Warning: override(s) for runs not in the report: {missing}')
     t = t.drop(columns=['in_samples'])
-    ctx.table(t, 'runs.csv', 'Runs and their metadata',
+    ctx.table(t, 'runs.csv', 'Runs and their metadata', item=('run', None),
               caption=f'Counts at Q.Value and PG.Q.Value <= {p["id_qval"]}; n_quantified is '
                       'protein groups with PG.MaxLFQ (best channel when multiplexed).')
     kept = t[t['kept']]
@@ -1033,7 +1126,7 @@ def _finish_runs(ctx, t, what, extra=None):
         best = int(t['n_quantified'].max()) if len(t) else 0
         raise ValueError(f'No runs are left after {what} (reasons in the runs table). '
                          f'The highest per-run protein count is {best}.')
-    ctx.table(t, 'runs.csv', 'Run decisions',
+    ctx.table(t, 'runs.csv', 'Run decisions', item=('run', None),
               caption='Every run, its metadata, and whether it goes forward.')
     reasons = t.loc[~t['kept'], 'reason'].str.replace(r' \(.*| of .*', '', regex=True)
     print(f'  Keeping {kept}/{len(t)} runs')
@@ -1169,7 +1262,7 @@ def step_outlier_qc(ctx):
         run_of = samples.set_index('RunID')['Run'].reindex(stats.index)
     stats.index = run_of.values
     stats.index.name = 'Run'
-    ctx.table(stats, 'outlier_stats.csv', 'Outlier statistics per run')
+    ctx.table(stats, 'outlier_stats.csv', 'Outlier statistics per run', item=('run', None))
     ctx.plot(lambda: plot_outliers(stats, p['mad']), 'outliers.png', 'Outlier criteria',
              info='One bar per sample (red: flagged as an outlier).\n'
                   'robust z: (value - median over samples) / (1.4826 × median absolute '
@@ -1202,30 +1295,65 @@ def step_feature_cut(ctx):
     samples = _samples(ctx)
     sel = _selection_matrix(pcadf, samples, ctx.per_channel)
     n_missing = (sel.isna() | (sel == 0)).sum(axis=0)
+    nan_counts = sel.isna().sum(axis=0)
+    cols = pd.Index(sel.columns.astype(str))
     mode = p['feature_cut_mode']
-    if mode == 'smooth-min':
+    only = [str(x) for x in p.get('only_proteins') or []]
+    drop = [str(x) for x in p.get('drop_proteins') or []]
+    if only:
+        # A hand-picked set replaces the automatic cut.
+        auto = cols
+        threshold = None
+    elif mode == 'smooth-min':
         keep, figs = _capture_figs(feature_cut_smooth_min, sel, plot=True,
                                    sigma=p['smooth_sigma'])
         for f in figs[:1]:
+            var = sel.var(axis=0, skipna=True)
+            ok = np.isfinite(var.to_numpy(float))
+            hits.points(f.axes[0], nan_counts[ok].to_numpy(float), var[ok].to_numpy(float),
+                        'protein', cols[ok])
             ctx.fig(f, 'feature_cut_smoothed_variance.png', 'Smooth-min feature cut',
                     caption='Variance vs missing runs per protein; the dotted line is the '
                             'cutoff.',
                     info='x: number of runs in which the protein is missing. y: variance of '
                          'its measured log abundances (smoothed over x). Proteins right of the '
                          'dotted line (missing in more runs) are left out of later steps.')
-        nan_counts = sel.isna().sum(axis=0)
-        kept = pd.Index(keep)
-        threshold = int(nan_counts[kept].max()) if len(kept) else 0
-    else:
-        kept = n_missing[n_missing <= p['feature_cut_n']].index
+        auto = pd.Index(keep).astype(str)
+        threshold = int(nan_counts.set_axis(cols)[auto].max()) if len(auto) else 0
+    elif mode == 'max-missing':
+        auto = cols[(n_missing <= p['feature_cut_n']).to_numpy()]
         threshold = p['feature_cut_n']
+    else:   # 'none': only the lists below
+        auto = cols
+        threshold = None
     plt.close('all')
-    table = pd.DataFrame({'Protein.Group': sel.columns, 'n_missing': n_missing.values,
-                          'kept': sel.columns.isin(kept)})
-    ctx.table(table, 'proteins.csv', 'Proteins and the feature cut', index=False)
-    print(f'  feature cut ({mode}): keeping {len(kept)}/{sel.shape[1]} proteins')
+    reason = pd.Series('', index=cols, dtype=object)
+    if only:
+        reason[~cols.isin(only)] = 'not in the chosen set'
+    else:
+        reason[~cols.isin(auto)] = 'automatic cut'
+    reason[cols.isin(drop)] = 'dropped by hand'
+    kept = cols[(reason == '').to_numpy()]
+    not_found = sorted(set(only + drop) - set(cols))
+    if not_found:
+        print(f'  Warning: {len(not_found)} protein group(s) chosen by hand are not in the '
+              f'QC matrix: {not_found[:10]}{" ..." if len(not_found) > 10 else ""}')
+    table = pd.DataFrame({'Protein.Group': cols, 'n_missing': n_missing.to_numpy(),
+                          'kept': cols.isin(kept), 'reason': reason.to_numpy()})
+    ctx.table(table, 'proteins.csv', 'Proteins and the feature cut', index=False,
+              item=('protein', 'Protein.Group'),
+              info='reason: why a protein is left out of later steps (automatic cut, dropped '
+                   'by hand, or not in the hand-picked set); blank when kept.')
+    how = 'hand-picked set' if only else mode
+    print(f'  feature cut ({how}): keeping {len(kept)}/{sel.shape[1]} proteins')
     ctx.summary = {'mode': mode, 'kept': int(len(kept)), 'total': int(sel.shape[1]),
                    'max_missing': threshold}
+    if only:
+        ctx.summary['only'] = len(only)
+    if drop:
+        ctx.summary['dropped_by_hand'] = int(cols.isin(drop).sum())
+    if not_found:
+        ctx.summary['not_found'] = not_found
 
 
 def step_normalize(ctx):
@@ -1245,6 +1373,36 @@ def step_normalize(ctx):
         extra['shift_range'] = [float(shifts.min()), float(shifts.max())]
     elif method == 'quantile':
         norm = normalize_quantile(logmat)
+    elif method == 'size_rulers':
+        groups = clean.drop_duplicates('Protein.Group')
+        slopes = size_slopes_for(groups, reference=p['ruler_ref'])
+        pg = clean.drop_duplicates('Precursor.Id').set_index('Precursor.Id')['Protein.Group']
+        norm, logsize, rulers = normalize_size_rulers(
+            logmat, pg, slopes['slope'], n_rulers=p['n_rulers'], reference=p['reference'])
+        genes = groups.set_index('Protein.Group').get('Genes')
+        rulers.insert(0, 'reference_protein', slopes['entry_name'].reindex(rulers.index))
+        if genes is not None:
+            rulers.insert(0, 'Genes', genes.reindex(rulers.index))
+        ctx.table(rulers.rename_axis('Protein.Group'), 'size_rulers.csv',
+                  'Size-ruler proteins',
+                  info='slope: log2 concentration vs log2 cell volume in bulk (Lanz et al. '
+                       '2022; negative = diluted in larger cells, as histones are). present: '
+                       'fraction of samples it was measured in. median_corr: median '
+                       'correlation of the cell sizes it implies with those of the other '
+                       'candidates (the rulers are the candidates that agree best).')
+        sizes = pd.DataFrame({'log2_size': logsize / np.log(2),
+                              'relative_size': np.exp(logsize)}).rename_axis('Run')
+        sizes['Condition'] = cond_of = samples['Condition'].reindex(sizes.index)
+        ctx.table(sizes, 'cell_sizes.csv', 'Estimated relative cell size per sample',
+                  info='Relative to the geometric mean of the samples (log2_size 0, '
+                       'relative_size 1), from the size-ruler proteins.')
+        ctx.plot(lambda: plot_cell_sizes(sizes['log2_size'], cond_of),
+                 'cell_sizes.png', 'Estimated cell size',
+                 info='Each point is a sample: its estimated log2 cell size relative to the '
+                      'average sample, from the size-ruler proteins, by condition.')
+        extra.update({'matched': int(len(slopes)), 'rulers': list(rulers['reference_protein']),
+                      'log2_size_range': [float(sizes['log2_size'].min()),
+                                          float(sizes['log2_size'].max())]})
     else:
         norm = normalize_vsn(logmat, ctx.subdir('vsn'), rscript=ctx.rscript)
     cond = samples['Condition']
@@ -1310,7 +1468,7 @@ def step_quant(ctx):
     quant.index.name = quant_se.index.name = 'RunID'
     quant.to_parquet(ctx.path('quant.parquet'))
     quant_se.to_parquet(ctx.path('quant_se.parquet'))
-    ctx.table(genes, 'protein_genes.csv', 'Protein annotation')
+    ctx.table(genes, 'protein_genes.csv', 'Protein annotation', item=('protein', None))
     print(f'  {p["method"]}: {quant.shape[1]} proteins x {quant.shape[0]} samples')
     ctx.summary = {'method': p['method'], 'proteins': int(quant.shape[1]),
                    'samples': int(quant.shape[0])}
@@ -1514,7 +1672,7 @@ def step_de_fit(ctx):
     for key, df in dea.items():
         df.index.name = 'Protein.Group'
         d = directions[key]
-        ctx.table(df, f'dea_{key}.tsv', f'DE: {key} (positive = {d["up"]})',
+        ctx.table(df, f'dea_{key}.tsv', f'DE: {key} (positive = {d["up"]})', item=('protein', None),
                   caption=f'All quantified proteins (the feature cut is applied by later '
                           f'steps). {_sign_note(d)}',
                   info=_de_table_info(d, list(cov_frame.columns), p['p_adjust']))
@@ -1748,7 +1906,8 @@ def step_cluster_profiles(ctx):
     clusters = pd.Series(lab, index=z.index, name='cluster')
     table = z.join(clusters)
     table.index.name = 'Protein.Group'
-    ctx.table(table, 'clusters.csv', 'Proteins, z-scored condition means and clusters')
+    ctx.table(table, 'clusters.csv', 'Proteins, z-scored condition means and clusters',
+              item=('protein', None))
     ctx.plot(lambda: plot_cluster_profiles(z, clusters, order), 'cluster_profiles.png',
              'Cluster profiles',
              info=f'Proteins significant (adj. p < {p["adj_p"]}) in any comparison, clustered '
@@ -2254,9 +2413,16 @@ def plot_step_missingness(ctx):
 
 
 def plot_step_missing_vs_intensity(ctx):
-    res = plot_missingness_vs_median(_qcmat(ctx))
-    fig = res[0] if isinstance(res, tuple) else plt.gcf()
-    ctx.fig(fig if hasattr(fig, 'savefig') else plt.gcf(), 'missing_vs_intensity.png',
+    pcadf = _qcmat(ctx)
+    plot_missingness_vs_median(pcadf)   # returns the histogram; draws on the current figure
+    fig = plt.gcf()
+    if fig.axes:
+        mat = pcadf.replace(0, np.nan)
+        med = mat.median()
+        ok = med.notna().to_numpy()
+        hits.points(fig.axes[0], mat.isna().sum()[ok].to_numpy(float) + 0.5,
+                    med[ok].to_numpy(float), 'protein', mat.columns[ok])
+    ctx.fig(fig, 'missing_vs_intensity.png',
             'Missingness vs intensity',
             caption='Proteins missing more often at low intensity suggest missing-not-at-'
                     'random values (detection limit).',
@@ -2302,6 +2468,167 @@ def plot_step_runs_per_protein(ctx):
                  'Lines: median and quartiles.')
 
 
+_OVERLAP_LEVELS = (('protein_groups', 'Protein.Group', 'protein groups'),
+                   ('precursors', 'Precursor.Id', 'precursors'))
+
+
+def _overlap_long(frac, shared, n, level, stage):
+    idx = frac.index.to_numpy()
+    k = len(idx)
+    df = pd.DataFrame({'level': level, 'stage': stage,
+                       'row': np.repeat(idx, k), 'column': np.tile(idx, k),
+                       'shared': shared.reindex(index=idx, columns=idx).to_numpy().ravel(),
+                       'fraction': frac.to_numpy().ravel().round(4)})
+    df['n_row'] = df['row'].map(n).fillna(0).astype(int)
+    df['n_column'] = df['column'].map(n).fillna(0).astype(int)
+    return df
+
+
+def _incidence_rows(m, names, rows):
+    """Rows *rows* of incidence matrix *m* (row names *names*); a name not
+    in *names* gets an empty row."""
+    from scipy import sparse
+    idx = pd.Index(names).get_indexer(list(rows))
+    ok = np.flatnonzero(idx >= 0)
+    sel = sparse.csr_matrix((np.ones(len(ok), np.float32), (ok, idx[ok])),
+                            shape=(len(idx), m.shape[0]))
+    return sparse.csc_matrix(sel @ m)
+
+
+OVERLAP_PAIRS_MAX = 150   # more runs: no per-pair CSV (4 n^2 rows), matrices in parquet
+
+
+def _overlap_run_summary(frac, n, cond, kept, level, stage):
+    """Per run: how much of its identifications other runs find, and how much
+    of theirs it finds (medians over the other runs; same / other condition)."""
+    f = frac.to_numpy(float).copy()
+    np.fill_diagonal(f, np.nan)
+    runs = frac.index
+    c = np.array([cond.get(r, 'unknown') for r in runs])
+    same = c[:, None] == c[None, :]
+
+    def med(a, axis):
+        with np.errstate(all='ignore'), warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            return np.round(np.nanmedian(a, axis=axis), 4)
+    return pd.DataFrame({
+        'level': level, 'stage': stage, 'run': runs, 'condition': c,
+        'kept': [r in kept for r in runs], 'n': n.reindex(runs).to_numpy(),
+        'found_in_others': med(f, 0),
+        'found_in_same_condition': med(np.where(same, f, np.nan), 0),
+        'found_in_other_conditions': med(np.where(~same, f, np.nan), 0),
+        'finds_of_others': med(f, 1),
+    })
+
+
+def _overlap_vmin(mats):
+    vals = np.concatenate([m.to_numpy(float).ravel() for m in mats])
+    vals = vals[np.isfinite(vals)]
+    lo = float(vals.min()) if len(vals) else 0.0
+    return min(np.floor(lo * 20) / 20, 0.9)
+
+
+def plot_step_id_overlap(ctx):
+    """Shared identifications between runs and between conditions, before
+    and after the QC cuts (dropped runs; proteins outside the feature cut)."""
+    p = ctx.params
+    clean = _clean(ctx)
+    unit = _ms_unit(clean, ctx.per_channel)
+    runs = _runs(ctx)
+    cond = (runs['condition'].fillna('unknown').astype(str) if 'condition' in runs
+            else pd.Series('unknown', index=runs.index))
+    kept = runs.index[runs['kept'].astype(bool)]
+    dropped = runs.index[~runs['kept'].astype(bool)]
+    # One pass over the report per level; every matrix below is a row / column
+    # subset of these incidence matrices.
+    inc = {col: id_incidence(clean, unit, col, p['id_qval'], p['id_qval'])
+           for _, col, _ in _OVERLAP_LEVELS}
+    cuts = [f'{len(dropped)} of {len(runs)} runs dropped']
+    prot = None
+    if ctx.has('features'):
+        prot = set(map(str, _kept_proteins(ctx)))
+        pg = inc['Protein.Group'][2]
+        cuts.append(f'{int((~pg.isin(prot)).sum())} protein groups removed by '
+                    'the feature cut (with their precursors)')
+    cuts = '; '.join(cuts)
+    stages_ = [('before', 'before QC cuts', runs.index), ('after', 'after QC cuts', kept)]
+    order = lambda idx: sorted(map(str, idx), key=lambda r: (cond.get(r, 'unknown'), r))
+    unit_name = 'MS run' if unit == 'MS.Run' else 'run'
+    long_runs, run_summ, long_cond, cond_panels, summary = [], [], [], {}, {}
+    pairs = len(runs) <= OVERLAP_PAIRS_MAX
+    kept_set = set(map(str, kept))
+    for level, col, what in _OVERLAP_LEVELS:
+        m_all, inc_runs, _, protein = inc[col]
+        run_panels = []
+        for stage, label, idx in stages_:
+            o = order(idx)
+            m = _incidence_rows(m_all, inc_runs, o)
+            if stage == 'after' and prot is not None:
+                m = m[:, np.flatnonzero(protein.isin(prot).to_numpy())]
+            frac, shared, n = overlap_from_incidence(m, o)
+            run_panels.append({'frac': frac, 'n': n, 'conditions': cond,
+                               'dropped': dropped if stage == 'before' else (),
+                               'title': f'Shared {what} between {unit_name}s, {label}'})
+            run_summ.append(_overlap_run_summary(frac, n, cond, kept_set, level, stage))
+            shared.astype(np.int32).to_parquet(
+                ctx.path(f'overlap_runs_{level}_{stage}.parquet'))
+            if pairs:
+                long_runs.append(_overlap_long(frac, shared, n, level, stage))
+            groups = {r: cond.get(r, 'unknown') for r in o}
+            cf, cs, cn = overlap_from_incidence(m, o, groups=groups)
+            cond_panels.setdefault(level, []).append(
+                {'frac': cf, 'n': cn, 'title': f'{what.capitalize()}, {label}'})
+            long_cond.append(_overlap_long(cf, cs, cn, level, stage))
+            summary[f'{level}_{stage}'] = int((np.asarray(m.sum(axis=0)).ravel() > 0).sum())
+        vmin = _overlap_vmin([q['frac'] for q in run_panels])
+        for q, (stage, label, _) in zip(run_panels, stages_):
+            ctx.plot(lambda q=q: plot_id_overlap([q], what, vmin=vmin, kind='run'),
+                     f'overlap_runs_{level}_{stage}.png',
+                     f'Shared {what} between {unit_name}s, {label}',
+                     caption=(f'{cuts}.' if stage == 'after' else
+                              f'Every {unit_name}; grey labels (above '
+                              f'{OVERLAP_LABEL_MAX} {unit_name}s, a dark strip): '
+                              'dropped by the QC cuts.'),
+                     info=f'Cell (row, column): the fraction of the {what} identified in the '
+                          f'column {unit_name} that are also identified in the row '
+                          f'{unit_name} (Q.Value and PG.Q.Value <= {p["id_qval"]}), so the '
+                          'matrix is not symmetric: a shallow run\'s identifications are '
+                          'mostly found in a deep run, not the other way round. Labels: '
+                          f'{unit_name} and its number of {what}. Colour strips: '
+                          'condition. Both plots share one colour scale.')
+    allc = [q for v in cond_panels.values() for q in v]
+    vmin = _overlap_vmin([q['frac'] for q in allc])
+    ctx.plot(lambda: plot_id_overlap(allc, 'identifications', ncol=2, vmin=vmin),
+             'overlap_conditions.png', 'Shared identifications between conditions',
+             caption=f'Before and after the QC cuts ({cuts}).',
+             info='A condition identifies a protein group (precursor) when any of its '
+                  f'{unit_name}s does. Cell (row, column): the fraction of the column '
+                  'condition\'s identifications also identified in the row condition. '
+                  'Labels: condition and its number of identifications.')
+    ctx.table(pd.concat(long_cond, ignore_index=True), 'overlap_conditions.csv',
+              'Shared identifications between conditions', index=False,
+              info='level: protein_groups or precursors; stage: before or after the QC cuts. '
+                   'shared: identified in both row and column; fraction = shared / n_column, '
+                   'the fraction of the column condition\'s identifications found in the row '
+                   'condition.')
+    ctx.table(pd.concat(run_summ, ignore_index=True), 'overlap_runs_summary.csv',
+              f'Shared identifications per {unit_name}', index=False, item=('run', 'run'),
+              info=f'One row per {unit_name}, level (protein_groups, precursors) and stage '
+                   '(before / after the QC cuts). n: its identifications. '
+                   'found_in_others: median over the other runs of the fraction of this '
+                   'run\'s identifications they also identify (and the same over runs of its '
+                   'own / of other conditions); finds_of_others: median fraction of another '
+                   'run\'s identifications this run also identifies. A run low on both is '
+                   'shallow or off; low found_in_others alone means identifications no other '
+                   'run makes. The full matrices (shared counts, the diagonal is n) are in '
+                   'overlap_runs_<level>_<stage>.parquet.')
+    if pairs:
+        ctx.table(pd.concat(long_runs, ignore_index=True), 'overlap_runs.csv',
+                  f'Shared identifications between {unit_name}s', index=False,
+                  info='As the condition table, per pair of runs.')
+    ctx.summary = dict(summary, runs_before=int(len(runs)), runs_after=int(len(kept)))
+
+
 def plot_step_quant_qc(ctx):
     pcadf = _qcmat(ctx)
     quant, _ = _quant(ctx)
@@ -2322,11 +2649,47 @@ def _plot_matrices(ctx):
     return samples, mat[kept], se[kept], label, run_labels
 
 
+def _protein_genes(ctx):
+    """{protein group: genes} from the quantification step (or {})."""
+    if not ctx.has('quant'):
+        return {}
+    gpath = ctx.inp('quant', 'protein_genes.csv')
+    if not os.path.exists(gpath):
+        return {}
+    g = pd.read_csv(gpath, index_col=0)
+    return g['Genes'].dropna().astype(str).to_dict() if 'Genes' in g else {}
+
+
+def _loadings_table(ctx, cols, name, title, info, axes_tags):
+    """Write a per-protein loadings table (*cols*: {column: values over
+    proteins}); *axes_tags*: [(ax, 'x'|'y'|'z', column)] open it from the plot."""
+    genes = _protein_genes(ctx)
+    first = next(iter(cols.values()))
+    t = pd.DataFrame({'Protein.Group': first.index.astype(str),
+                      'Genes': [genes.get(x, '') for x in first.index]})
+    for c, v in cols.items():
+        t[c] = np.round(v.to_numpy(float), 5)
+    ctx.table(t, name, title, index=False, item=('protein', 'Protein.Group'), info=info)
+    for ax, axis, col in axes_tags:
+        hits.tag_axis(ax, axis, name, col)
+
+
 def plot_step_pca(ctx):
     samples, mat, _, label, run_labels = _plot_matrices(ctx)
     ret = plot_pca_3d(mat, sorted(samples['Batch'].unique()), sorted(samples['Condition'].unique()),
                       {}, run_labels=run_labels, title=f'PCA ({label})')
-    ctx.fig(ret, 'pca.png', f'PCA, {label}',
+    fig, _, pca = ret
+    pcs = [f'PC{i}' for i in range(pca.n_components_)]
+    ev = ', '.join(f'{c} {v:.1%}' for c, v in zip(pcs, pca.explained_variance_ratio_))
+    _loadings_table(
+        ctx, {c: pd.Series(pca.components_[i], index=mat.columns) for i, c in enumerate(pcs)},
+        'pca_loadings.csv', 'PCA loadings',
+        f'Each protein\'s weight in each principal component (variance explained: {ev}). '
+        'Proteins with large positive or negative weights drive that axis of the plot. Click '
+        'an axis of the plot to open this table sorted by it.',
+        [(ax, a, c) for ax in fig.axes if hasattr(ax, 'zaxis')
+         for a, c in zip('xyz', pcs)])
+    ctx.fig(fig, 'pca.png', f'PCA, {label}',
             info=f'Principal component analysis of the samples ({label} matrix, kept proteins). '
                  'PC0, PC1, PC2: the first three components (directions of greatest variation; '
                  'the axis values are arbitrary units). The three panels show the same '
@@ -2345,9 +2708,21 @@ def plot_step_mds(ctx):
     for f in ('mds_quant_input.csv', 'mds_se_input.csv'):
         if os.path.exists(ctx.path(f)):
             os.remove(ctx.path(f))
-    ctx.fig(plot_mds_se(coords, sorted(samples['Batch'].unique()),
-                        sorted(samples['Condition'].unique()), run_labels=run_labels,
-                        title=f'SE-weighted MDS ({label})'),
+    if not coords.index.isin(mat.index).all() and len(coords) == len(mat):
+        coords.index = mat.index   # R rewrote the sample names; same order
+    fig = plot_mds_se(coords, sorted(samples['Batch'].unique()),
+                      sorted(samples['Condition'].unique()), run_labels=run_labels,
+                      title=f'SE-weighted MDS ({label})')
+    m = mat.reindex(coords.index)
+    dims = {d: m.corrwith(coords[d]) for d in ('dim1', 'dim2') if d in coords}
+    _loadings_table(
+        ctx, dims, 'mds_loadings.csv', 'MDS: protein correlation with each dimension',
+        'MDS places samples from their pairwise distances and has no loadings; instead, '
+        'each protein\'s Pearson correlation across samples between its abundance and the '
+        'samples\' coordinate on that dimension. Click an axis of the plot to open this '
+        'table sorted by it.',
+        [(fig.axes[0], a, d) for a, d in zip('xy', dims)])
+    ctx.fig(fig,
             'mds.png', f'SE-weighted MDS, {label}',
             caption='Distances approximate the leading z-statistic between samples, using '
                     'limpa standard errors.',
@@ -2675,7 +3050,8 @@ def plot_step_rna_go_overlap(ctx):
 STEP_FUNCS = {
     'read': step_read, 'channel_norm': step_channel_norm, 'channel_split': step_channel_split,
     'precursor_filter': step_precursor_filter, 'peptide_filter': step_peptide_filter,
-    'contaminants': step_contaminants, 'samples': step_samples, 'run_filter': step_run_filter,
+    'contaminants': step_contaminants, 'protein_select': step_protein_select,
+    'samples': step_samples, 'run_filter': step_run_filter,
     'run_cut': step_run_cut, 'qc_matrix': step_qc_matrix, 'outlier_qc': step_outlier_qc,
     'feature_cut': step_feature_cut, 'normalize': step_normalize, 'quant': step_quant,
     'de_fit': step_de_fit, 'correct': step_correct, 'enrich': step_enrich,
@@ -2689,6 +3065,7 @@ STEP_FUNCS = {
     'plot_missing_vs_intensity': plot_step_missing_vs_intensity, 'plot_cv': plot_step_cv,
     'plot_rank_abundance': plot_step_rank_abundance, 'plot_sample_corr': plot_step_sample_corr,
     'plot_runs_per_protein': plot_step_runs_per_protein, 'plot_quant_qc': plot_step_quant_qc,
+    'plot_id_overlap': plot_step_id_overlap,
     'plot_pca': plot_step_pca, 'plot_mds': plot_step_mds, 'plot_volcano': plot_step_volcano,
     'plot_pval_hist': plot_step_pval_hist, 'plot_ma': plot_step_ma,
     'plot_se_trend': plot_step_se_trend, 'plot_de_overlap': plot_step_de_overlap,

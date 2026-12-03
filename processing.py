@@ -784,6 +784,91 @@ def run_id_counts(clean, run_col='Run', qval=0.01, pg_qval=0.01):
     return counts
 
 
+def id_incidence(clean, run_col='Run', feature='Protein.Group', qval=0.01, pg_qval=0.01):
+    """Which run identifies which feature.
+
+    A run identifies a feature (``Protein.Group``, ``Precursor.Id``, ...) when
+    it has a precursor of it with ``Q.Value <= qval`` and ``PG.Q.Value <=
+    pg_qval`` (as :func:`run_id_counts`).
+
+    Returns ``(m, runs, features, protein)``: ``m`` a 0/1 sparse (CSC) matrix
+    runs x features, the run and feature names (Index of str, runs: every
+    run of *clean*, sorted), and each feature's ``Protein.Group`` (Series).
+    """
+    from scipy import sparse
+    sub = clean
+    if 'Q.Value' in sub.columns:
+        sub = sub[sub['Q.Value'] <= qval]
+    if 'PG.Q.Value' in sub.columns:
+        sub = sub[sub['PG.Q.Value'] <= pg_qval]
+    sub = sub[sub[run_col].notna() & sub[feature].notna()]
+    runs = pd.Index(sorted(clean[run_col].dropna().astype(str).unique()))
+    rcode, rnames = pd.factorize(sub[run_col])
+    rows = runs.get_indexer(pd.Index(rnames).astype(str))[rcode]
+    cols, fnames = pd.factorize(sub[feature])
+    m = sparse.csc_matrix((np.ones(len(rows), np.float32), (rows, cols)),
+                          shape=(len(runs), len(fnames)))
+    m.sum_duplicates()
+    m.data[:] = 1
+    features = pd.Index(fnames).astype(str)
+    if feature == 'Protein.Group':
+        protein = pd.Series(features, index=features)
+    else:
+        first = pd.Series(sub['Protein.Group'].to_numpy()).groupby(cols).first()
+        protein = pd.Series(first.reindex(range(len(features))).astype(str).to_numpy(),
+                            index=features)
+    return m, runs, features, protein
+
+
+def overlap_from_incidence(m, names, groups=None, chunk=8192):
+    """``(fraction, shared, n)`` (see :func:`id_overlap`) of an incidence
+    matrix with row *names*; *groups* ({name: group}) pools rows first."""
+    from scipy import sparse
+    names = pd.Index(names).astype(str)
+    if groups is not None:
+        g = pd.Series(groups).astype(str)
+        gnames = pd.Index(sorted(set(g)))
+        sel = np.flatnonzero(names.isin(g.index))
+        pool = sparse.csr_matrix(
+            (np.ones(len(sel), np.float32),
+             (gnames.get_indexer(g.reindex(names[sel]).to_numpy()), sel)),
+            shape=(len(gnames), len(names)))
+        m = sparse.csc_matrix(pool @ m)
+        m.data[:] = 1
+        names = gnames
+    # Most runs identify most features, so the incidence is dense: multiply it
+    # densely, a block of features at a time (memory: runs x chunk floats).
+    shared = np.zeros((len(names), len(names)))
+    for start in range(0, m.shape[1], chunk):
+        blk = m[:, start:start + chunk].toarray()
+        shared += blk @ blk.T
+    shared = shared.round().astype(np.int64)
+    n = np.diag(shared).copy()
+    with np.errstate(divide='ignore', invalid='ignore'):
+        frac = np.where(n[None, :] > 0, shared / np.maximum(n[None, :], 1), np.nan)
+    return (pd.DataFrame(frac, index=names, columns=names),
+            pd.DataFrame(shared, index=names, columns=names),
+            pd.Series(n, index=names))
+
+
+def id_overlap(clean, groups=None, run_col='Run', feature='Protein.Group', qval=0.01,
+               pg_qval=0.01):
+    """Shared identifications between runs (or groups of runs).
+
+    Identification as in :func:`id_incidence`. *groups* ({run: group}) pools
+    runs: a group identifies a feature when any of its runs does; runs not in
+    *groups* are left out.
+
+    Returns ``(fraction, shared, n)``: ``shared`` (square DataFrame) counts
+    the features identified in both its row and column, ``n`` (Series) the
+    features of each, and ``fraction.loc[r, c] = shared.loc[r, c] / n[c]``
+    is the fraction of column *c*'s features also identified in row *r* (NaN
+    when *c* has none).
+    """
+    m, runs, _, _ = id_incidence(clean, run_col, feature, qval, pg_qval)
+    return overlap_from_incidence(m, runs, groups)
+
+
 def run_cut_smooth_min(values, bw_method=None, min_prominence=0.05, grid_size=512):
     """Run cut at the density valley above the lowest mode of a per-run metric.
 
@@ -2590,6 +2675,110 @@ def normalize_vsn(logmat, work_dir, rscript='Rscript'):
     os.remove(outp)
     out.columns = logmat.columns
     return out.reindex(index=logmat.index)
+
+
+# Protein size slopes (log2 concentration vs log2 cell volume) measured in bulk
+# by Lanz et al. 2022 (Mol Cell 82:3255, doi:10.1016/j.molcel.2022.07.017,
+# Table S1): mean of two experiments, in primary lung fibroblasts (HLF) and
+# hTERT RPE-1 cells. Used as rulers to estimate single-cell size, as in Lanz
+# et al. 2023 (J Proteome Res 22:3773, doi:10.1021/acs.jproteome.3c00441).
+SIZE_SLOPES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data',
+                                'lanz2022_size_slopes.csv')
+
+
+def size_slopes_for(groups, reference='rpe', path=None):
+    """Lanz et al. 2022 size slopes for the protein groups in *groups* (a frame
+    with Protein.Group and Genes). A group matches by a UniProt accession or,
+    failing that, by gene symbol (case-insensitive, so mouse genes match their
+    human orthologues; old and new symbols are both listed). Groups matching
+    more than one reference protein are left out. Returns a frame indexed by
+    Protein.Group with slope, entry_name and match."""
+    ref = pd.read_csv(path or SIZE_SLOPES_FILE)
+    ref = ref[ref[f'slope_{reference}'].notna()]
+    by_acc = dict(zip(ref['uniprot'].dropna(), ref.loc[ref['uniprot'].notna(), 'entry_name']))
+    primary, alias = {}, {}
+    for name, genes in zip(ref['entry_name'], ref['genes'].fillna('')):
+        for seg in str(genes).split(';'):
+            words = seg.split()
+            for i, w in enumerate(words):
+                (primary if i == 0 else alias).setdefault(w.upper(), set()).add(name)
+    slope = dict(zip(ref['entry_name'], ref[f'slope_{reference}']))
+    rows = {}
+    for pg, genes in zip(groups['Protein.Group'], groups.get('Genes', pd.Series(
+            [''] * len(groups), index=groups.index))):
+        accs = [a.split('-')[0] for a in str(pg).split(';')]
+        hit = {by_acc[a] for a in accs if a in by_acc}
+        how = 'accession'
+        if not hit:
+            syms = [g.strip().upper() for g in str(genes if isinstance(genes, str) else '')
+                    .split(';') if g.strip()]
+            hit = set().union(*[primary.get(s, set()) for s in syms]) if syms else set()
+            if not hit:
+                hit = set().union(*[alias.get(s, set()) for s in syms]) if syms else set()
+            how = 'gene'
+        if len(hit) == 1:
+            name = hit.pop()
+            rows[pg] = {'slope': float(slope[name]), 'entry_name': name, 'match': how}
+    return pd.DataFrame.from_dict(rows, orient='index', columns=['slope', 'entry_name', 'match'])
+
+
+def estimate_cell_size(prot, slopes, n_rulers=5, n_candidates=20, min_present=0.8,
+                       min_abs_slope=0.3):
+    """Relative cell size of each sample from size-ruler proteins (Lanz et al.
+    2023). *prot*: protein x sample log abundances, each protein centred on its
+    mean; *slopes*: reference slope per protein (index matching *prot*).
+
+    Candidates are proteins with |slope| >= *min_abs_slope* measured in at least
+    *min_present* of the samples; of the *n_candidates* steepest, the *n_rulers*
+    whose implied sizes (log abundance / slope) agree best with the others
+    (largest median correlation) are the rulers. Each sample's log size m is the
+    least-squares fit of the rulers' log abundances to slope x m. Returns
+    ``(log_size, rulers)``: natural log size per sample, centred on 0, and a
+    table describing the rulers."""
+    s = slopes.reindex(prot.index)
+    present = prot.notna().mean(axis=1)
+    cand = s[(s.abs() >= min_abs_slope) & (present >= min_present)]
+    cand = cand.reindex(cand.abs().sort_values(ascending=False).index)[:n_candidates]
+    if cand.empty:
+        raise ValueError('normalize: no size-ruler proteins found (no protein with a Lanz '
+                         f'et al. size slope of |slope| >= {min_abs_slope} is measured in '
+                         f'{min_present:.0%} of the samples)')
+    implied = prot.loc[cand.index].div(cand, axis=0).T
+    if len(cand) > 1:
+        corr = implied.corr(min_periods=max(3, int(0.5 * len(implied))))
+        np.fill_diagonal(corr.values, np.nan)
+        agree = corr.median(axis=1)
+    else:
+        agree = pd.Series(np.nan, index=cand.index)
+    order = agree.fillna(-np.inf).sort_values(ascending=False).index
+    rulers = list(order[:n_rulers])
+    y, sr = prot.loc[rulers], s[rulers]
+    obs = y.notna()
+    num = y.fillna(0).mul(sr, axis=0).sum(axis=0)
+    den = obs.mul(sr ** 2, axis=0).sum(axis=0)
+    m = (num / den.where(den > 0)).fillna(0.0)
+    m = m - m.mean()
+    table = pd.DataFrame({'slope': sr, 'present': present[rulers],
+                          'median_corr': agree[rulers]})
+    return m, table
+
+
+def normalize_size_rulers(logmat, precursor_groups, slopes, n_rulers=5, reference='shared'):
+    """Median-centre the samples, then remove the effect of cell size on each
+    protein's concentration (Lanz et al. 2023): estimate each sample's log size
+    m from size-ruler proteins (estimate_cell_size) and subtract slope x m from
+    every precursor of a protein with a reference slope (proteins without one
+    are taken to scale with size, slope 0). *precursor_groups*: Protein.Group
+    per precursor (index matching *logmat*); *slopes*: slope per
+    Protein.Group. Returns ``(normalised, log_size, rulers)``."""
+    med, _ = normalize_median(logmat, reference=reference)
+    centred = med.sub(med.mean(axis=1), axis=0)
+    pg = precursor_groups.reindex(med.index)
+    prot = centred.groupby(pg).median()
+    m, rulers = estimate_cell_size(prot, slopes, n_rulers=n_rulers)
+    s = pg.map(slopes).fillna(0.0)
+    out = med - np.outer(s.to_numpy(float), m.reindex(med.columns).to_numpy(float))
+    return out, m, rulers
 
 
 def _robust_z(x, min_scale=0.0):

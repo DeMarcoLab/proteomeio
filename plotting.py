@@ -16,6 +16,11 @@ from sklearn.decomposition import PCA
 import scanpy as sc
 import anndata
 
+try:
+    from .hits import points as hit_points, tag_points, tag_grid, tag_bands
+except ImportError:   # standalone (python process.py ...)
+    from proteomeio.hits import points as hit_points, tag_points, tag_grid, tag_bands
+
 
 # ---------------------------------------------------------------------------
 ## Plotting
@@ -40,6 +45,7 @@ def plot_pg_counts(fullprotdf, quan_col='PG.MaxLFQ', figsize=(15, 4)):
     fig = plt.figure(figsize=figsize)
     plt.ylim(0, counts['n_proteins'].max() + 1000)
     sns.barplot(data=counts, x='Run', y='n_proteins', hue='Batch_Condition')
+    tag_bands(plt.gca(), 'x', 'run', counts['Run'].unique())
     plt.xlabel('Run')
     plt.ylabel('Number of PGs')
     plt.xticks(rotation=45, ha='right')
@@ -96,6 +102,7 @@ def plot_quan_boxplots(df, quan_cols=None, figsize=(15, 30)):
         ax.set_title(col)
         sns.boxplot(df.sort_values(by='Run'), x=col, y='Run',
                     hue='Batch_Condition', ax=ax)
+        tag_bands(ax, 'y', 'run', df.sort_values(by='Run')['Run'].unique())
     plt.tight_layout()
     plt.show()
     return fig
@@ -202,6 +209,7 @@ def plot_pca_3d(pcadf, batches, conditions, clean_bybatch,
                                  c=labels_list[j], cmap='viridis')
             ax.legend(*scatter.legend_elements())
         ax.set(title=titles[j], xlabel='PC0', ylabel='PC1', zlabel='PC2')
+        hit_points(ax, X[:, 0], X[:, 1], 'run', pcadf.index, z=X[:, 2])
         ax.xaxis.set_ticklabels([])
         ax.yaxis.set_ticklabels([])
         ax.zaxis.set_ticklabels([])
@@ -275,6 +283,7 @@ def plot_mds_se(coords, batches, conditions, colors=None, run_labels=None,
 
     if not plotted_any:
         ax.scatter(coords['dim1'], coords['dim2'], c='steelblue')
+    hit_points(ax, coords['dim1'], coords['dim2'], 'run', coords.index)
 
     ve1 = coords['var_explained_1'].iloc[0] if 'var_explained_1' in coords.columns else None
     ve2 = coords['var_explained_2'].iloc[0] if 'var_explained_2' in coords.columns else None
@@ -371,6 +380,8 @@ def plot_volcano(limma_df, coef_col='Coef.cond', pval_col='P.value.cond',
 
     ax.set_xlim(*xlim)
     ax.set_ylim(*ylim)
+    hit_points(ax, x, y, 'protein', limma_df.index,
+               labels=limma_df['Genes'] if 'Genes' in limma_df else None)
     ax.set_xlabel(xlabel or coef_col)
     ax.set_ylabel(f'-log10({pval_col})')
     ax.set_title(title)
@@ -782,13 +793,18 @@ def plot_id_depth_by_condition(counts, kind='box', conditions=None, metrics=None
             for patch, colr in zip(bp['boxes'], colors):
                 patch.set_facecolor(colr)
                 patch.set_alpha(0.45)
+        hx, hy, hid = [], [], []
         for i, colr in zip(pos, colors):
             vals = data[i - 1]
             jitter = np.linspace(-0.13, 0.13, len(vals))
             ax.plot(i + jitter, vals, 'o', ms=4, color=colr,
                     markeredgecolor='white', markeredgewidth=0.4, zorder=3)
+            hx += list(i + jitter)
+            hy += list(vals)
+            hid += list(counts.index[(counts['Condition'] == groups[i - 1]).to_numpy()])
             ax.annotate(f'n={len(vals)}', (i, vals.max()), textcoords='offset points',
                         xytext=(0, 7), ha='center', fontsize=8, color='#444444')
+        hit_points(ax, hx, hy, 'run', hid)
         title = f'{nice.capitalize()} per run by condition'
         nonempty = [d for d in data if len(d)]
         if len(nonempty) > 1 and len(np.unique(np.concatenate(nonempty))) > 1:
@@ -898,10 +914,132 @@ def plot_id_counts(runs, metrics=(('n_peptides', 'peptides'),
     for ax, (col, nice) in zip(axes.ravel(), metrics):
         ax.bar(range(len(runs)), runs[col].to_numpy(float),
                color=np.where(kept, '#4878CF', '#CCCCCC'))
+        tag_bands(ax, 'x', 'run', runs.index)
         ax.set_ylabel(nice)
         ax.set_xticks(range(len(runs)), runs.index, rotation=90, fontsize=6)
         _tidy(ax)
     axes.ravel()[0].set_title('Identifications per run (grey: dropped)', fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
+OVERLAP_LABEL_MAX = 150    # more runs than this: no run labels (strips only)
+
+
+def _overlap_cell(k):
+    """Cell size (inches) of a k x k overlap heatmap: about 12 inches across
+    beyond 30 rows, so 1000 runs still make a readable picture."""
+    return 0.62 if k <= 8 else 0.36 if k <= 30 else 12 / k
+
+
+def _segments(values):
+    """[(start, stop, value)] of the runs of equal consecutive values."""
+    out, start = [], 0
+    for i in range(1, len(values) + 1):
+        if i == len(values) or values[i] != values[start]:
+            out.append((start, i, values[start]))
+            start = i
+    return out
+
+
+def _overlap_ax(fig, ax, frac, n, title, what, conditions=None, dropped=(), vmin=0.0,
+                annotate_max=90, kind=None):
+    """One overlap heatmap: cell (r, c) = fraction of column c's identifications
+    also found in row r, written in the cell when there is room."""
+    k = len(frac)
+    cell = _overlap_cell(k)
+    data = frac.to_numpy(float)
+    cmap = plt.get_cmap('viridis').copy()
+    cmap.set_bad('#eeeeee')
+    im = ax.imshow(np.ma.masked_invalid(data), cmap=cmap, vmin=vmin, vmax=1,
+                   interpolation='nearest')
+    if kind:
+        tag_grid(ax, im, rows=(kind, frac.index), cols=(kind, frac.columns))
+    ax.grid(False)
+    dropped = set(map(str, dropped))
+    if k <= OVERLAP_LABEL_MAX:
+        lab_fs = min(9, max(3, cell * 72 * 0.45))
+        labels = [f'{r}  ({int(n.get(r, 0)):,})' for r in frac.index]
+        ax.set_xticks(range(k), labels, rotation=90 if k > 6 else 0, fontsize=lab_fs)
+        ax.set_yticks(range(k), labels, fontsize=lab_fs)
+        for tl in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
+            if tl.get_text().split('  (')[0] in dropped:
+                tl.set_color('#999999')
+    else:
+        ax.set_xticks([])
+        ax.set_yticks([])
+    if k <= annotate_max:
+        fs = min(10, max(3.2, cell * 72 * 0.3))
+        norm = plt.Normalize(vmin, 1)
+        for i in range(k):
+            for j in range(k):
+                v = data[i, j]
+                if np.isnan(v):
+                    continue
+                txt = '1' if v >= 1 else '>.99' if v > 0.995 else f'{v:.2f}'.lstrip('0')
+                ax.text(j, i, txt, ha='center', va='center', fontsize=fs,
+                        color='white' if norm(v) < 0.55 else 'black')
+    # Strips outside the matrix: condition, and (without labels) dropped runs.
+    t = max(0.8, 0.025 * k)
+    strips = []
+    if conditions is not None:
+        cond = pd.Series(conditions).astype(str)
+        rowc = [cond.get(r, 'unknown') for r in frac.index]
+        cols = _cond_colors(rowc)
+        strips.append([cols[c] for c in rowc])
+        handles = [plt.Line2D([], [], marker='s', ls='', color=v, label=c)
+                   for c, v in cols.items()]
+        if k > OVERLAP_LABEL_MAX and dropped:
+            handles.append(plt.Line2D([], [], marker='s', ls='', color='#333333',
+                                      label='dropped run'))
+        ax.legend(handles=handles, fontsize=7, frameon=False, bbox_to_anchor=(1.18, 1),
+                  loc='upper left', title='condition', title_fontsize=8)
+    if k > OVERLAP_LABEL_MAX and dropped:
+        strips.append(['#333333' if str(r) in dropped else 'none' for r in frac.index])
+    wmin = max(1.0, k / 250)   # a lone dropped run still shows at 1000 runs
+    for depth, colors in enumerate(strips):
+        off = -0.5 - (depth + 1) * (t + 0.15 * t)
+        for a, b, col in _segments(colors):
+            if col == 'none':
+                continue
+            w = max(b - a, wmin)
+            a = (a + b) / 2 - w / 2
+            ax.add_patch(plt.Rectangle((a - 0.5, off), w, t, color=col, clip_on=False,
+                                       lw=0))
+            ax.add_patch(plt.Rectangle((off, a - 0.5), t, w, color=col, clip_on=False,
+                                       lw=0))
+    ax.set_xlabel(f'column: reference {what} set'
+                  + (f' ({k} runs, grouped by condition)' if k > OVERLAP_LABEL_MAX else ''))
+    ax.set_ylabel('row: found in')
+    # Title and y label clear of the strips, whatever size the axes end up.
+    ext = len(strips) * 1.15 * t / k
+    if strips and k <= OVERLAP_LABEL_MAX:
+        ax.set_title(title, fontsize=11, pad=8 + 22 * len(strips))
+    else:   # no tick labels: place by the strips' extent in axes fractions
+        ax.set_title(title, fontsize=11, y=1 + ext + 0.01, pad=4)
+        if strips:
+            ax.yaxis.set_label_coords(-ext - 0.015, 0.5)
+    fig.colorbar(im, ax=ax, fraction=0.035, pad=0.02,
+                 label=f'fraction of the column\'s {what} found in the row')
+
+
+def plot_id_overlap(panels, what, ncol=2, vmin=0.0, kind=None):
+    """Shared-identification heatmaps (see :func:`processing.id_overlap`).
+
+    *panels*: dicts with ``frac``, ``n``, ``title`` and optionally
+    ``conditions`` ({run: condition}, drawn as colour strips) and ``dropped``
+    (runs drawn with grey labels; a dark strip when there are too many runs
+    to label). Panels share the colour scale
+    [vmin, 1]. *kind*: what rows and columns are (e.g. 'run'), to make them
+    selectable (see :mod:`proteomeio.hits`)."""
+    k = max(len(p['frac']) for p in panels)
+    cell = _overlap_cell(k)
+    side = max(3.5, cell * k + 2.5)
+    fig, axes = _grid(len(panels), w=side + 2.6, h=side + 0.8, ncol=ncol)
+    for ax, p in zip(axes, panels):
+        _overlap_ax(fig, ax, p['frac'], p['n'], p['title'], what,
+                    conditions=p.get('conditions'), dropped=p.get('dropped', ()), vmin=vmin,
+                    kind=kind)
     fig.tight_layout()
     return fig
 
@@ -921,7 +1059,8 @@ def plot_missingness_heatmap(pcadf, conditions=None, max_proteins=4000):
     mat = m.loc[rows, order].to_numpy(float)
     fig, ax = plt.subplots(figsize=(10, max(3, 0.18 * len(rows) + 1.5)))
     ax.grid(False)
-    ax.imshow(mat, aspect='auto', cmap='Greys', interpolation='nearest', vmin=0, vmax=1)
+    im = ax.imshow(mat, aspect='auto', cmap='Greys', interpolation='nearest', vmin=0, vmax=1)
+    tag_grid(ax, im, rows=('run', rows), cols=('protein', order))
     ax.set_yticks(range(len(rows)), [str(r) for r in rows], fontsize=6)
     ax.set_xlabel(f'protein groups, most to least often measured (n = {m.shape[1]})')
     frac = 1 - m.to_numpy().mean()
@@ -967,7 +1106,8 @@ def plot_rank_abundance(pcadf):
     """Mean log intensity of each protein against its rank (dynamic range)."""
     mean = pcadf.mean().dropna().sort_values(ascending=False) / np.log(10)
     fig, ax = plt.subplots(figsize=(6.5, 4.5))
-    ax.plot(np.arange(1, len(mean) + 1), mean.to_numpy(), '.', ms=2, color='#4878CF')
+    line, = ax.plot(np.arange(1, len(mean) + 1), mean.to_numpy(), '.', ms=2, color='#4878CF')
+    tag_points(line, 'protein', mean.index)
     ax.set_xlabel('protein rank')
     ax.set_ylabel('mean log10 intensity')
     span = mean.iloc[0] - mean.iloc[-1] if len(mean) else 0
@@ -992,6 +1132,7 @@ def plot_sample_corr(mat, conditions=None, title='Sample correlation'):
     n = len(c)
     fig, ax = plt.subplots(figsize=(max(5, 0.22 * n + 3), max(4.5, 0.22 * n + 2)))
     im = ax.imshow(c.to_numpy(), cmap='viridis', interpolation='nearest')
+    tag_grid(ax, im, rows=('run', c.index), cols=('run', c.columns))
     ax.set_xticks(range(n), [str(x) for x in c.columns], rotation=90, fontsize=6)
     ax.set_yticks(range(n), [str(x) for x in c.index], fontsize=6)
     ax.grid(False)
@@ -1037,6 +1178,8 @@ def plot_ma(tables, mean_abund, adj_p=0.05):
         ax.scatter(x[~sig], y[~sig], s=3, color='#BBBBBB', rasterized=True)
         ax.scatter(x[up], y[up], s=4, color='#D65F5F', label=f'up {up.sum()}')
         ax.scatter(x[dn], y[dn], s=4, color='#4878CF', label=f'down {dn.sum()}')
+        hit_points(ax, x, y, 'protein', df.index,
+                   labels=df['Genes'] if 'Genes' in df else None)
         ax.axhline(0, color='black', lw=0.6)
         ax.set_title(k, fontsize=9)
         ax.set_xlabel('mean log2 abundance')
@@ -1060,6 +1203,8 @@ def plot_se_trend(tables, mean_abund):
         y = (df['SE.cond'] / np.log(2)).to_numpy()
         ok = np.isfinite(x) & np.isfinite(y)
         ax.scatter(x[ok], y[ok], s=3, color='#999999', rasterized=True)
+        hit_points(ax, x[ok], y[ok], 'protein', df.index[ok],
+                   labels=df['Genes'][ok] if 'Genes' in df else None)
         if ok.sum() > 20:
             bins = np.quantile(x[ok], np.linspace(0, 1, 21))
             idx = np.clip(np.digitize(x[ok], bins[1:-1]), 0, 19)
@@ -1136,6 +1281,8 @@ def plot_de_heatmap(mat, conditions, proteins, title='Top DE proteins', labels=N
     im = ax.imshow(z.to_numpy(), aspect='auto', cmap='RdBu_r', vmin=-2.5, vmax=2.5,
                    interpolation='nearest')
     ylab = [str((labels or {}).get(p, p))[:30] for p in z.index]
+    tag_grid(ax, im, rows=('protein', z.index, [str((labels or {}).get(p, p)) for p in z.index]),
+             cols=('run', z.columns))
     ax.set_yticks(range(z.shape[0]), ylab, fontsize=6 if z.shape[0] > 40 else 7)
     ax.set_xticks(range(z.shape[1]), [str(c) for c in z.columns], rotation=90, fontsize=6)
     cc = _cond_colors(cond.values)
@@ -1203,6 +1350,26 @@ def plot_enrich_dot(tables, top_n=15, notes=None):
     return fig
 
 
+def plot_cell_sizes(log2_size, conditions):
+    """Estimated log2 cell size per sample (index), as points by condition."""
+    cond = pd.Series(conditions).reindex(log2_size.index).astype(str)
+    levels = sorted(cond.unique())
+    cc = _cond_colors(cond.values)
+    rng = np.random.default_rng(0)
+    fig, ax = plt.subplots(figsize=(max(4, 1.2 * len(levels) + 2), 4))
+    for i, c in enumerate(levels):
+        v = log2_size[cond == c].to_numpy(float)
+        ax.scatter(i + rng.uniform(-0.15, 0.15, len(v)), v, s=18, alpha=0.8,
+                   color=cc.get(c, '#4878CF'))
+        ax.hlines(np.median(v), i - 0.3, i + 0.3, color='black', lw=1)
+    ax.axhline(0, color='grey', lw=0.6, ls=':')
+    ax.set_xticks(range(len(levels)), levels, rotation=45, ha='right')
+    ax.set_ylabel('log2 cell size (relative)')
+    _tidy(ax)
+    fig.tight_layout()
+    return fig
+
+
 def plot_norm_compare(before, after, conditions=None, method=''):
     """Per-sample intensity densities and boxes, before and after normalisation
     (log2 precursor intensities; samples as columns)."""
@@ -1245,6 +1412,7 @@ def plot_outliers(stats, mad):
         s = stats[c]
         flag = stats['outlier'].astype(bool)
         ax.bar(range(len(s)), s.to_numpy(float), color=np.where(flag, '#D65F5F', '#4878CF'))
+        tag_bands(ax, 'x', 'run', s.index)
         cut = -mad if c == 'corr_z' else mad
         ax.axhline(cut, color='black', ls=':', lw=1.2, label=f'cut {cut:+g}')
         ax.set_xticks(range(len(s)), [str(x) for x in s.index], rotation=90, fontsize=6)

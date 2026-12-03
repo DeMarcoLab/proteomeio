@@ -75,6 +75,8 @@ NODE_ID = re.compile(r'[a-z0-9_]{1,32}')
 # only). "optional": blank allowed (None). "when":
 # {key: value or [values]} shows the field only then (it is still a
 # parameter). "advanced": folded away in the UI. "hidden": not shown in the UI.
+# "key_default": left out of the node key while at its default (for fields
+# added to an existing step, so earlier nodes don't all turn stale).
 #
 # Steps: "kind" data or plot. "needs": artifacts read from ancestors;
 # "optional" ones may be absent. "provides": artifacts this step makes.
@@ -169,6 +171,28 @@ STEPS = [
           'help': 'auto detects Cont_ (0602_Universal_Contaminants) or cRAP; must match '
                   'the search FASTA.'},
      ]},
+    {'id': 'protein_select', 'title': 'Manual protein removal', 'kind': 'data', 'code': 1,
+     'needs': ['clean'], 'provides': ['clean'], 'skip': 'identity',
+     'short': 'remove {drop_proteins}, keep only {only_proteins}',
+     'desc': 'Remove protein groups by hand from the data itself, before runs are counted '
+             'and proteins normalised or quantified: contaminants the search FASTA does not '
+             'tag, carry-over, proteins that should not be there at all. Unlike the feature '
+             'cut (which only hides proteins from the results), they are gone from every '
+             'later step, including quantification and the DE fit. Proteins selected in a '
+             'plot or table can be sent here.',
+     'fields': [
+         {'key': 'drop_proteins', 'label': 'Remove protein groups', 'type': 'list',
+          'default': [], 'placeholder': 'none',
+          'help': 'Protein.Group ids (or accessions, see Match).'},
+         {'key': 'only_proteins', 'label': 'Keep only these protein groups', 'type': 'list',
+          'default': [], 'placeholder': 'all',
+          'help': 'Blank: every protein group (minus the removed ones).'},
+         {'key': 'match', 'label': 'Match', 'type': 'enum', 'default': 'group',
+          'choices': ['group', 'member'],
+          'labels': {'group': 'Whole protein group ids (as in the plots and tables)',
+                     'member': 'Any accession in the group (e.g. P02768 removes every '
+                               'group containing albumin)'}},
+     ]},
     # -- runs ----------------------------------------------------------------------------
     {'id': 'samples', 'title': 'Samples', 'kind': 'data', 'code': 1,
      'needs': ['clean', 'runinfo'], 'provides': ['runs', 'ids'], 'skip': 'required',
@@ -258,17 +282,27 @@ STEPS = [
      'short': '{feature_cut_mode}',
      'desc': 'Which proteins are reported. Quantification and DE use every QC-passed '
              'protein; this filters what later steps show and test for enrichment. '
-             'Skipped: every protein.',
+             'Protein groups can also be dropped, or a set chosen, by hand (or by '
+             'selecting them in a plot or table); to take proteins out of the data '
+             'itself, use Manual protein removal instead. Skipped: every protein.',
      'fields': [
          {'key': 'feature_cut_mode', 'label': 'Method', 'type': 'enum', 'default': 'smooth-min',
-          'choices': ['smooth-min', 'max-missing'],
+          'choices': ['smooth-min', 'max-missing', 'none'],
           'labels': {'smooth-min': 'Smooth-min (variance vs missingness)',
-                     'max-missing': 'Maximum missing runs'}},
+                     'max-missing': 'Maximum missing runs',
+                     'none': 'No automatic cut (the lists below only)'}},
          {'key': 'feature_cut_n', 'label': 'Drop proteins missing in more than N runs',
           'type': 'int', 'default': 20, 'when': {'feature_cut_mode': 'max-missing'}},
          {'key': 'smooth_sigma', 'label': 'Smoothing sigma', 'type': 'float', 'default': 10.0,
           'advanced': True, 'when': {'feature_cut_mode': 'smooth-min'},
           'help': 'Gaussian smoothing of the max-variance curve, in missing-run units.'},
+         {'key': 'drop_proteins', 'label': 'Always drop protein groups', 'type': 'list',
+          'default': [], 'key_default': True, 'placeholder': 'none',
+          'help': 'Protein.Group ids, left out whatever the method says.'},
+         {'key': 'only_proteins', 'label': 'Only these protein groups', 'type': 'list',
+          'default': [], 'key_default': True, 'placeholder': 'all',
+          'help': 'A hand-picked set replaces the automatic cut (Always drop still '
+                  'applies).'},
      ]},
     {'id': 'normalize', 'title': 'Normalisation', 'kind': 'data', 'code': 1,
      'needs': ['clean', 'qcmat'], 'provides': ['clean'], 'skip': 'identity',
@@ -278,12 +312,30 @@ STEPS = [
              'here to compare methods.',
      'fields': [
          {'key': 'method', 'label': 'Method', 'type': 'enum', 'default': 'median',
-          'choices': ['median', 'quantile', 'vsn'],
+          'choices': ['median', 'quantile', 'vsn', 'size_rulers'],
           'labels': {'median': 'Median centring', 'quantile': 'Quantile',
-                     'vsn': 'VSN (variance stabilising; R vsn)'}},
+                     'vsn': 'VSN (variance stabilising; R vsn)',
+                     'size_rulers': 'Cell-size rulers (single cells; Lanz et al. 2023)'},
+          'help': 'Cell-size rulers: median centring, then each sample\'s cell size is '
+                  'estimated from proteins whose concentration changes most with size '
+                  '(histones and others, slopes from Lanz et al. 2022) and its effect '
+                  'removed from every protein with a known slope. For single-cell data '
+                  'of one cell type; a confounded condition (e.g. one that enlarges '
+                  'cells) loses that part of its effect. Histone rulers track DNA per '
+                  'volume, so S/G2 cells read as smaller than they are.'},
          {'key': 'reference', 'label': 'Medians from', 'type': 'enum', 'default': 'shared',
-          'choices': ['shared', 'all'], 'when': {'method': 'median'},
+          'choices': ['shared', 'all'], 'when': {'method': ['median', 'size_rulers']},
           'labels': {'shared': 'Precursors seen in every sample', 'all': 'All precursors'}},
+         {'key': 'ruler_ref', 'label': 'Size slopes from', 'type': 'enum', 'default': 'rpe',
+          'choices': ['rpe', 'hlf'], 'when': {'method': 'size_rulers'}, 'key_default': True,
+          'labels': {'rpe': 'hTERT RPE-1 cells (4,386 proteins)',
+                     'hlf': 'Primary lung fibroblasts (2,798 proteins)'},
+          'help': 'Lanz et al. 2022 bulk measurements. Proteins match by UniProt '
+                  'accession or gene symbol (so mouse genes match too).'},
+         {'key': 'n_rulers', 'label': 'Ruler proteins', 'type': 'int', 'default': 5,
+          'when': {'method': 'size_rulers'}, 'advanced': True, 'key_default': True,
+          'help': 'Chosen from the 20 steepest well-measured proteins, as the ones whose '
+                  'size estimates agree best. Lanz et al. found no gain beyond 5.'},
      ]},
     {'id': 'quant', 'title': 'Quantification', 'kind': 'data', 'code': 1,
      'needs': ['clean', 'qcmat'], 'provides': ['quant'], 'skip': 'required',
@@ -533,44 +585,50 @@ STEPS = [
 
 # Plots: drawn from their data node's (or an ancestor's) outputs.
 PLOTS = [
-    {'id': 'plot_ids', 'title': 'Identifications per run', 'icon': 'ID',
+    {'id': 'plot_ids', 'code': 2, 'title': 'Identifications per run', 'icon': 'ID',
      'needs': ['runs'], 'attach': ['samples'], 'fields': []},
-    {'id': 'plot_quantities', 'title': 'Intensity distributions', 'icon': 'Box',
+    {'id': 'plot_quantities', 'code': 2, 'title': 'Intensity distributions', 'icon': 'Box',
      'needs': ['qcmat', 'features?'], 'attach': ['qc_matrix'],
      'fields': [{'key': 'kept_only', 'label': 'Kept proteins only (feature cut)',
                  'type': 'bool', 'default': False}]},
-    {'id': 'plot_pg_counts', 'title': 'Protein groups per sample', 'icon': 'PG',
+    {'id': 'plot_pg_counts', 'code': 2, 'title': 'Protein groups per sample', 'icon': 'PG',
      'needs': ['qcmat'], 'attach': ['qc_matrix'], 'fields': []},
     {'id': 'plot_pg_hist', 'title': 'Protein group count distribution', 'icon': 'Hst',
      'needs': ['qcmat'], 'attach': [], 'fields': []},
-    {'id': 'plot_id_depth', 'title': 'ID depth by condition', 'icon': 'Dep',
+    {'id': 'plot_id_depth', 'code': 2, 'title': 'ID depth by condition', 'icon': 'Dep',
      'needs': ['ids', 'qcmat'], 'attach': ['qc_matrix'],
      'fields': [{'key': 'kind', 'label': 'Style', 'type': 'enum', 'default': 'box',
                  'choices': ['box', 'violin']}]},
-    {'id': 'plot_missingness', 'title': 'Missingness heatmap', 'icon': 'NA',
+    {'id': 'plot_missingness', 'code': 2, 'title': 'Missingness heatmap', 'icon': 'NA',
      'needs': ['qcmat'], 'attach': ['qc_matrix'], 'fields': []},
-    {'id': 'plot_missing_vs_intensity', 'title': 'Missingness vs intensity', 'icon': 'MvI',
+    {'id': 'plot_missing_vs_intensity', 'code': 2, 'title': 'Missingness vs intensity', 'icon': 'MvI',
      'needs': ['qcmat'], 'attach': ['qc_matrix'], 'fields': []},
     {'id': 'plot_cv', 'title': 'CV per condition', 'icon': 'CV',
      'needs': ['qcmat'], 'attach': ['qc_matrix'], 'fields': []},
-    {'id': 'plot_rank_abundance', 'title': 'Rank abundance', 'icon': 'Rnk',
+    {'id': 'plot_rank_abundance', 'code': 2, 'title': 'Rank abundance', 'icon': 'Rnk',
      'needs': ['qcmat'], 'attach': [], 'fields': []},
-    {'id': 'plot_sample_corr', 'title': 'Sample correlation', 'icon': 'Cor',
+    {'id': 'plot_sample_corr', 'code': 2, 'title': 'Sample correlation', 'icon': 'Cor',
      'needs': ['qcmat', 'quant?', 'matrix?', 'features?'], 'attach': ['qc_matrix'],
      'desc': 'Uses the most processed matrix at its node (corrected, quantified, or the QC '
              'matrix).', 'fields': []},
+    {'id': 'plot_id_overlap', 'code': 2, 'title': 'Shared identifications', 'icon': 'Ovl',
+     'needs': ['clean', 'runs', 'features?'], 'attach': ['feature_cut'],
+     'desc': 'Heatmaps of the protein groups and precursors shared between runs and between '
+             'conditions, before and after the QC cuts (dropped runs, the feature cut).',
+     'fields': [{'key': 'id_qval', 'label': 'Identified at Q.Value and PG.Q.Value <=',
+                 'type': 'float', 'default': 0.01}]},
     {'id': 'plot_runs_per_protein', 'title': 'Runs per protein', 'icon': 'RpP',
      'needs': ['qcmat'], 'attach': ['feature_cut'], 'fields': []},
     {'id': 'plot_quant_qc', 'title': 'QC matrix vs quantification', 'icon': 'QvQ',
      'needs': ['quant', 'qcmat'], 'attach': ['quant'], 'fields': []},
-    {'id': 'plot_pca', 'title': 'PCA', 'icon': 'PCA',
+    {'id': 'plot_pca', 'code': 2, 'title': 'PCA', 'icon': 'PCA',
      'needs': ['quant', 'qcmat', 'matrix?', 'features?'], 'attach': ['quant', 'correct'],
      'desc': 'Corrected matrix when attached below the covariate correction.', 'fields': []},
-    {'id': 'plot_mds', 'title': 'SE-weighted MDS', 'icon': 'MDS',
+    {'id': 'plot_mds', 'code': 2, 'title': 'SE-weighted MDS', 'icon': 'MDS',
      'needs': ['quant', 'qcmat', 'matrix?', 'features?'], 'attach': ['quant', 'correct'],
      'fields': [{'key': 'mds_top', 'label': 'Top proteins per pair', 'type': 'int',
                  'default': 500}]},
-    {'id': 'plot_volcano', 'title': 'Volcano', 'icon': 'Vol',
+    {'id': 'plot_volcano', 'code': 2, 'title': 'Volcano', 'icon': 'Vol',
      'needs': ['de', 'features?'], 'attach': ['de_fit'],
      'fields': [{'key': 'volcano_xlim', 'label': '|log FC| axis limit', 'type': 'float',
                  'default': 4.0},
@@ -579,11 +637,11 @@ PLOTS = [
     {'id': 'plot_pval_hist', 'title': 'P-value histograms', 'icon': 'p',
      'needs': ['de'], 'attach': ['de_fit'],
      'desc': 'Flat with a peak near 0 when the test is calibrated.', 'fields': []},
-    {'id': 'plot_ma', 'title': 'MA plots', 'icon': 'MA',
+    {'id': 'plot_ma', 'code': 2, 'title': 'MA plots', 'icon': 'MA',
      'needs': ['de', 'quant', 'features?'], 'attach': ['de_fit'],
      'fields': [{'key': 'adj_p', 'label': 'Highlight adj. p below', 'type': 'float',
                  'default': 0.05}]},
-    {'id': 'plot_se_trend', 'title': 'SE vs abundance', 'icon': 'SA',
+    {'id': 'plot_se_trend', 'code': 2, 'title': 'SE vs abundance', 'icon': 'SA',
      'needs': ['de', 'quant'], 'attach': [],
      'desc': 'Standard error of each comparison against mean abundance (mean-variance '
              'trend).', 'fields': []},
@@ -591,7 +649,7 @@ PLOTS = [
      'needs': ['de', 'features?'], 'attach': ['de_fit'],
      'fields': [{'key': 'adj_p', 'label': 'Significant at adj. p below', 'type': 'float',
                  'default': 0.05}]},
-    {'id': 'plot_de_heatmap', 'title': 'Top DE heatmap', 'icon': 'Map',
+    {'id': 'plot_de_heatmap', 'code': 2, 'title': 'Top DE heatmap', 'icon': 'Map',
      'needs': ['de', 'quant', 'qcmat', 'matrix?', 'features?'], 'attach': ['correct'],
      'fields': [{'key': 'top_n', 'label': 'Proteins', 'type': 'int', 'default': 50},
                 {'key': 'adj_p', 'label': 'adj. p below', 'type': 'float', 'default': 0.05}]},
@@ -649,16 +707,17 @@ def needs(s):
 # Templates: the default workflow
 # ---------------------------------------------------------------------------
 
-_CHAIN = ['precursor_filter', 'peptide_filter', 'contaminants', 'samples', 'run_filter',
+_CHAIN = ['precursor_filter', 'peptide_filter', 'contaminants', 'protein_select', 'samples',
+          'run_filter',
           'run_cut', 'qc_matrix', 'outlier_qc', 'feature_cut', 'normalize', 'quant',
           'de_fit', 'correct', 'enrich', 'cluster_profiles']
-_SKIPPED = {'peptide_filter', 'run_cut', 'outlier_qc', 'normalize', 'cluster_profiles',
+_SKIPPED = {'peptide_filter', 'protein_select', 'run_cut', 'outlier_qc', 'normalize', 'cluster_profiles',
             'channel_norm', 'growth_rate', 'turnover_rates', 'turnover_fit'}
 _DEFAULT_PLOTS = {
     'samples': ['plot_ids'],
     'qc_matrix': ['plot_quantities', 'plot_pg_counts', 'plot_id_depth', 'plot_missingness',
                   'plot_missing_vs_intensity', 'plot_cv', 'plot_sample_corr'],
-    'feature_cut': ['plot_runs_per_protein'],
+    'feature_cut': ['plot_runs_per_protein', 'plot_id_overlap'],
     'quant': ['plot_quant_qc', 'plot_pca', 'plot_mds'],
     'de_fit': ['plot_volcano', 'plot_pval_hist', 'plot_ma', 'plot_de_overlap'],
     'correct': ['plot_pca', 'plot_mds', 'plot_de_heatmap', 'plot_sample_corr'],
@@ -1046,7 +1105,12 @@ def node_key(n, provider_keys):
     s = step(n['step'])
     files = {f['key']: _file_stamp(n['params'][f['key']])
              for f in s['fields'] if f['type'] == 'path' and n['params'].get(f['key'])}
-    blob = json.dumps({'step': s['id'], 'code': s['code'], 'params': n['params'],
+    # Fields added to an existing step leave the key alone at their default, so
+    # adding them doesn't make every earlier node of that step stale.
+    params = {k: v for k, v in n['params'].items()
+              if not any(f['key'] == k and f.get('key_default') and v == f['default']
+                         for f in s['fields'])}
+    blob = json.dumps({'step': s['id'], 'code': s['code'], 'params': params,
                        'files': files, 'reads': provider_keys}, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
