@@ -814,6 +814,9 @@ def plot_id_depth_by_condition(counts, kind='box', conditions=None, metrics=None
                       ha='right' if len(groups) > 4 else 'center')
         ax.set_xlabel('condition')
         ax.set_ylabel(f'identified {nice} per run')
+        # Counts: the axis starts at 0, with room above for the n= labels.
+        top = max((float(np.nanmax(d)) for d in data if len(d)), default=1.0)
+        ax.set_ylim(0, max(ax.get_ylim()[1], top * 1.08, 1.0))
         ax.set_title(title, fontsize=11)
         ax.spines['top'].set_visible(False)
         ax.spines['right'].set_visible(False)
