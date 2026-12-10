@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import traceback
@@ -37,6 +38,7 @@ try:
     from . import hits
     from .processing import (
         fromreport, cleanreport, remove_contam_precursors, assign_metadata,
+        combine_reports, strip_source,
         build_pcadf, feature_cut_smooth_min, run_limpa_pipeline,
         run_id_counts, run_cut_smooth_min, run_cut_gmm,
         limma_covariate_correct, propagate_batch_correction_se, run_limpa_mds,
@@ -57,6 +59,7 @@ try:
         plot_sample_corr, plot_pval_hist, plot_ma, plot_se_trend, plot_de_overlap,
         plot_de_heatmap, plot_enrich_dot, plot_norm_compare, plot_outliers,
         plot_cluster_profiles, plot_cell_sizes, plot_id_overlap, OVERLAP_LABEL_MAX,
+        _segments as plotting_segments,
     )
     from .impute_plots import (plot_truth_vs_imputed, plot_runs_per_protein,
                                plot_missingness_vs_median)
@@ -70,6 +73,7 @@ except ImportError:
     from proteomeio import hits  # type: ignore[no-redef]
     from proteomeio.processing import (  # type: ignore[no-redef]
         fromreport, cleanreport, remove_contam_precursors, assign_metadata,
+        combine_reports, strip_source,
         build_pcadf, feature_cut_smooth_min, run_limpa_pipeline,
         run_id_counts, run_cut_smooth_min, run_cut_gmm,
         limma_covariate_correct, propagate_batch_correction_se, run_limpa_mds,
@@ -90,6 +94,7 @@ except ImportError:
         plot_sample_corr, plot_pval_hist, plot_ma, plot_se_trend, plot_de_overlap,
         plot_de_heatmap, plot_enrich_dot, plot_norm_compare, plot_outliers,
         plot_cluster_profiles, plot_cell_sizes, plot_id_overlap, OVERLAP_LABEL_MAX,
+        _segments as plotting_segments,
     )
     from proteomeio.impute_plots import (  # type: ignore[no-redef]
         plot_truth_vs_imputed, plot_runs_per_protein, plot_missingness_vs_median,
@@ -190,7 +195,8 @@ def _map_uniprot_to_symbols(uniprot_cols: list) -> dict:
     except ImportError:
         return {}
     mg = mygene.MyGeneInfo()
-    primary = [s.split(';')[0].split('-')[0].split('.')[0] for s in uniprot_cols]
+    primary = [strip_source(s.split(';')[0]).split('-')[0].split('.')[0]
+               for s in uniprot_cols]
     results = mg.querymany(list(set(primary)), scopes='uniprot', fields='symbol',
                            returnall=True, verbose=False)
     uid_to_sym = {}
@@ -665,7 +671,7 @@ def _report(ctx):
     """The (multiplexed: possibly normalised / split) report."""
     sid, params, _ = ctx.provider('report')
     if sid == 'read':
-        df = fromreport(params['report'], contamkw=[])
+        df = _read_reports(params)[0]
         excluded = set(ctx.rec('report').get('summary', {}).get('excluded_by_keyword', []))
         if excluded:
             df = df[~df['Run'].astype(str).isin(excluded)]
@@ -834,13 +840,35 @@ def _ms_unit(clean, per_channel):
 # Steps: report
 # ---------------------------------------------------------------------------
 
+def _read_reports(p, verbose=False):
+    """(report, info): the Read step's report, or its reports combined
+    (combine_reports) when it lists further ones."""
+    srcs = opt.report_sources(p)
+    frames = []
+    for label, path in srcs:
+        if not os.path.exists(path):
+            raise FileNotFoundError(f'report not found: {path}')
+        if verbose:
+            print(f'  Reading {path}' + (f' ({label})' if len(srcs) > 1 else ''))
+        frames.append((label, fromreport(path, contamkw=[])))
+    return combine_reports(frames, p.get('combine') or 'merge')
+
+
 def step_read(ctx):
     p = ctx.params
-    report = p['report']
-    if not os.path.exists(report):
-        raise FileNotFoundError(f'report not found: {report}')
-    print(f'  Reading {report}')
-    df = fromreport(report, contamkw=[])
+    df, combined = _read_reports(p, verbose=True)
+    if len(combined['sources']) > 1:
+        if combined['mode'] == 'merge':
+            some = combined['runs_in_some_sources']
+            print(f'  Merged {len(combined["sources"])} reports on run names: '
+                  f'{combined["runs_in_every_source"]} run(s) in every report'
+                  + ''.join(f'; {len(v)} only in some ({k}: {", ".join(v[:5])}'
+                            f'{" ..." if len(v) > 5 else ""})' for k, v in some.items()))
+            print(f'  {combined["shared_protein_groups"]} protein group(s) and '
+                  f'{combined["shared_precursor_ids"]} precursor(s) found by more than one '
+                  'search (kept per search, flagged)')
+        else:
+            print(f'  {len(combined["sources"])} reports as distinct runs (label/run)')
     all_runs = sorted(df['Run'].astype(str).unique())
     kws = p['contam_keywords']
     excluded = [r for r in all_runs if any(k in r for k in kws)]
@@ -860,9 +888,14 @@ def step_read(ctx):
     runs.index = runs.index.astype(str)
     runs.index.name = 'Run'
     runs['duplicate_of'] = pd.Series(dups, dtype=object).reindex(runs.index)
-    ctx.table(runs, 'runs.csv', 'Runs in the report',
-              caption='Runs left after the name filter; duplicate_of names a run with '
-                      'identical content.')
+    caption = 'Runs left after the name filter; duplicate_of names a run with identical content.'
+    if 'Source' in df:
+        order = {lab: i for i, lab in enumerate(combined['sources'])}
+        runs['Source'] = (df.groupby('Run')['Source']
+                          .agg(lambda x: ','.join(sorted(set(x), key=order.get)))
+                          .reindex(runs.index))
+        caption += ' Source: the report(s) the run is in.'
+    ctx.table(runs, 'runs.csv', 'Runs in the report', caption=caption)
     multiplexed = len(found) >= 2
     print(f'  {len(runs)} runs, {df["Protein.Group"].nunique()} protein groups'
           + (f'; multiplexed, channels {found}' if multiplexed else '; label-free'))
@@ -870,6 +903,8 @@ def step_read(ctx):
                    'excluded_by_keyword': excluded, 'duplicates': dups,
                    'n_runs': int(len(runs)),
                    'protein_groups': int(df['Protein.Group'].nunique())}
+    if len(combined['sources']) > 1:
+        ctx.summary['combined'] = combined
 
 
 def step_channel_norm(ctx):
@@ -973,6 +1008,274 @@ def step_contaminants(ctx):
                    'protein_groups': int(clean['Protein.Group'].nunique())}
 
 
+# Organism of a UniProt entry name (ALBU_HUMAN -> HUMAN).
+_ORGANISM_CODE = re.compile(r'_([A-Z0-9]{3,5})$')
+
+
+def _organisms(names):
+    """Organism of each protein group from its Protein.Names: the species
+    codes of its entries joined by + ('' when none has one)."""
+    def one(v):
+        codes = {m.group(1) for n in str(v).split(';')
+                 if (m := _ORGANISM_CODE.search(n.strip()))}
+        return '+'.join(sorted(codes))
+    return names.map(one)
+
+
+def _groups_table(clean, id_qval, contam_tag):
+    """One row per protein group of the clean report: names, genes,
+    organism, source, identification counts, contaminant and shared flags."""
+    pg = clean['Protein.Group'].astype(str)
+    first = lambda col: (clean[col].astype(str).groupby(pg).first() if col in clean
+                         else pd.Series('', index=pg.unique()))
+    t = pd.DataFrame({'Protein.Names': first('Protein.Names'), 'Genes': first('Genes')})
+    t.index.name = 'Protein.Group'
+    t['organism'] = _organisms(t['Protein.Names'])
+    if 'Source' in clean:
+        src = clean.groupby(pg)['Source'].agg(lambda x: '+'.join(sorted(set(map(str, x)))))
+        t['source'] = src.reindex(t.index).fillna('')
+        no_org = t['organism'] == ''
+        t.loc[no_org, 'organism'] = t.loc[no_org, 'source']
+    else:
+        t['source'] = ''
+    t.loc[t['organism'] == '', 'organism'] = 'unknown'
+    ok = pd.Series(True, index=clean.index)
+    for c in ('Q.Value', 'PG.Q.Value'):
+        if c in clean:
+            ok &= clean[c].astype(float) <= id_qval
+    idd = clean[ok]
+    ipg = pg[ok]
+    pep = 'Stripped.Sequence' if 'Stripped.Sequence' in clean else 'Precursor.Id'
+    prec = 'Precursor.Original' if 'Precursor.Original' in clean else 'Precursor.Id'
+    for col, src_col in (('n_peptides', pep), ('n_precursors', prec), ('n_runs', 'Run')):
+        t[col] = idd.groupby(ipg)[src_col].nunique().reindex(t.index).fillna(0).astype(int)
+    t['contaminant'] = t.index.str.contains(contam_tag, regex=False) if contam_tag else False
+    if 'Shared.Sources' in clean:
+        t['shared'] = (clean['Shared.Sources'] != '').groupby(pg).any().reindex(t.index) \
+            .fillna(False).astype(bool)
+    else:
+        t['shared'] = False
+    return t
+
+
+def _group_runs(clean, id_qval):
+    """Per run and protein group: identified peptides and precursors (at
+    Q.Value and PG.Q.Value <= id_qval), for per-run counts by set."""
+    ok = pd.Series(True, index=clean.index)
+    for c in ('Q.Value', 'PG.Q.Value'):
+        if c in clean:
+            ok &= clean[c].astype(float) <= id_qval
+    d = clean[ok]
+    pep = 'Stripped.Sequence' if 'Stripped.Sequence' in d else 'Precursor.Id'
+    prec = 'Precursor.Original' if 'Precursor.Original' in d else 'Precursor.Id'
+    g = d.groupby([d['Run'].astype(str), d['Protein.Group'].astype(str)])
+    out = pd.DataFrame({'n_peptides': g[pep].nunique(), 'n_precursors': g[prec].nunique()})
+    if 'PG.MaxLFQ' in d:   # natural log (precursor filter); 0 / missing: not quantified
+        out['log_maxlfq'] = g['PG.MaxLFQ'].max().replace(0, np.nan)
+    return out.reset_index()
+
+
+def _eval_set(tree, t, sets):
+    """Boolean Series (over the groups table t) of one set rule's tree."""
+    kind = tree[0]
+    if kind == 'or':
+        return _eval_set(tree[1], t, sets) | _eval_set(tree[2], t, sets)
+    if kind == 'and':
+        return _eval_set(tree[1], t, sets) & _eval_set(tree[2], t, sets)
+    if kind == 'not':
+        return ~_eval_set(tree[1], t, sets)
+    if kind == 'cmp':
+        _, what, op, num = tree
+        v = t[f'n_{what}']
+        return {'<=': v <= num, '>=': v >= num, '<': v < num, '>': v > num, '=': v == num}[op]
+    _, atom, val = tree
+    if atom == 'organism':
+        return t['organism'].str.upper() == val.upper()
+    if atom == 'source':
+        return t['source'].str.split('+').map(lambda xs: val in xs)
+    if atom in ('contains', 'regex'):
+        text = pd.Series(t.index, index=t.index) + ' ' + t['Protein.Names'] + ' ' + t['Genes']
+        if atom == 'contains':
+            return text.str.lower().str.contains(val.lower(), regex=False)
+        return text.str.contains(val, regex=True)
+    if atom == 'ids':
+        ids = {x.strip() for x in val.split(',') if x.strip()}
+        return pd.Series([g in ids or bool({strip_source(a) for a in g.split(';')} & ids)
+                          for g in t.index], index=t.index)
+    if atom == 'set':
+        if val not in sets:
+            raise ValueError(f'set:{val}: no set of that name (defined above it, or automatic)')
+        return sets[val]
+    return t[atom].astype(bool)   # contaminant, shared
+
+
+def _match_pairs(q, r, p):
+    """(query row, reference row) index pairs of precursors that match:
+    same precursor id, or m/z within ppm and RT.Start / RT.Stop each within
+    rt_tol; within the same run or across all runs (p['within'])."""
+    prec = 'Precursor.Original' if 'Precursor.Original' in q else 'Precursor.Id'
+    if p['match'] == 'precursor':
+        on = [prec] + (['Run'] if p['within'] == 'run' else [])
+        m = q[on].reset_index().merge(r[on].reset_index(), on=on, suffixes=('_q', '_r'))
+        return m['index_q'].to_numpy(), m['index_r'].to_numpy()
+    cols = ['Precursor.Mz', 'RT.Start', 'RT.Stop']
+    missing = [c for c in cols if c not in q]
+    if missing:
+        raise ValueError(f'matching by m/z and RT needs report columns {missing}')
+    tol, rt = p['ppm'] * 1e-6, p['rt_tol']
+    blocks = (q.groupby('Run').groups.items() if p['within'] == 'run'
+              else [(None, q.index)])
+    r_by_run = r.groupby('Run').groups if p['within'] == 'run' else None
+    out_q, out_r = [], []
+    for run, qidx in blocks:
+        ridx = r.index if run is None else r_by_run.get(run)
+        if ridx is None or not len(ridx):
+            continue
+        rr = r.loc[ridx, cols].dropna().sort_values('Precursor.Mz')
+        rmz, rs, re_ = (rr[c].to_numpy(float) for c in cols)
+        rid = rr.index.to_numpy()
+        qq = q.loc[qidx, cols].dropna()
+        for start in range(0, len(qq), 200_000):   # bounded memory
+            c = qq.iloc[start:start + 200_000]
+            qmz, qs, qe = (c[col].to_numpy(float) for col in cols)
+            lo = np.searchsorted(rmz, qmz * (1 - tol), side='left')
+            hi = np.searchsorted(rmz, qmz * (1 + tol), side='right')
+            cnt = hi - lo
+            if not cnt.sum():
+                continue
+            qi = np.repeat(np.arange(len(c)), cnt)
+            ri = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt) + np.repeat(lo, cnt)
+            ok = (np.abs(rs[ri] - qs[qi]) <= rt) & (np.abs(re_[ri] - qe[qi]) <= rt)
+            out_q.append(c.index.to_numpy()[qi[ok]])
+            out_r.append(rid[ri[ok]])
+    if not out_q:
+        return np.array([], dtype=int), np.array([], dtype=int)
+    return np.concatenate(out_q), np.concatenate(out_r)
+
+
+def _sharing(clean, t, query, ref, p):
+    """Per protein group of *query*: (category, n_precursors, n_matched,
+    partner, partner_shared) against the precursors of *ref*'s groups (a
+    group in both sets is not compared with itself)."""
+    pg = clean['Protein.Group'].astype(str)
+    prec = 'Precursor.Original' if 'Precursor.Original' in clean else 'Precursor.Id'
+    qg = set(t.index[query])
+    q = clean[pg.isin(qg)]
+    r = clean[pg.isin(set(t.index[ref]))]
+    qi, ri = _match_pairs(q, r, p)
+    pairs = pd.DataFrame({'q': pg.loc[qi].to_numpy(), 'prec': clean.loc[qi, prec].to_numpy(),
+                          'r': pg.loc[ri].to_numpy()})
+    pairs = pairs[pairs['q'] != pairs['r']].drop_duplicates()
+    n_prec = q.groupby(pg.loc[q.index])[prec].nunique()
+    n_hit = pairs.groupby('q')['prec'].nunique()
+    res = pd.DataFrame({'n_precursors': n_prec}).reindex(sorted(qg)).fillna(0).astype(int)
+    res['n_matched'] = n_hit.reindex(res.index).fillna(0).astype(int)
+    res['category'] = np.where(res['n_matched'] == 0, 'clean',
+                               np.where(res['n_matched'] >= res['n_precursors'], 'degen', 'mixed'))
+    res.loc[t.loc[res.index, 'contaminant'].astype(bool).to_numpy(), 'category'] = 'contaminant'
+    top = pairs.groupby(['q', 'r'])['prec'].nunique().reset_index()
+    top = top.sort_values(['q', 'prec', 'r'], ascending=[True, False, True]).drop_duplicates('q')
+    top = top.set_index('q')
+    res['partner'] = top['r'].reindex(res.index).fillna('')
+    res['partner_shared'] = top['prec'].reindex(res.index).fillna(0).astype(int)
+    return res
+
+
+def step_protein_sets(ctx):
+    p = ctx.params
+    clean = _clean(ctx)
+    tag = _resolve_contam_tag(clean, p['contam_tag'])
+    t = _groups_table(clean, p['id_qval'], tag)
+    _group_runs(clean, p['id_qval']).to_parquet(ctx.path('group_runs.parquet'), index=False)
+    rules = opt.parse_sets(p['sets'])
+    given = {name for name, _ in rules}
+    sets, how = {}, {}
+    if p['auto_sets']:
+        for org in sorted(set(t['organism'])):
+            if org not in given and org != 'unknown' and '+' not in org:
+                sets[org], how[org] = t['organism'] == org, f'organism:{org}'
+        for src in sorted({x for v in t['source'] for x in v.split('+') if x}):
+            if src not in given and src not in sets:
+                sets[src], how[src] = t['source'].str.split('+').map(lambda xs: src in xs), \
+                    f'source:{src}'
+    pending = opt.parse_compare(p['compare'])
+    compared = {}
+
+    def run_comparisons():
+        # Every comparison whose two sets now exist; its category sets follow.
+        for q, r, prefix in list(pending):
+            if q in sets and r in sets:
+                res = _sharing(clean, t, sets[q], sets[r], p)
+                compared[f'{q} vs {r}'] = res
+                col = res['category'].reindex(t.index).fillna('')
+                for cat in opt.SHARING:
+                    sets[f'{prefix}.{cat}'] = col == cat
+                    how[f'{prefix}.{cat}'] = f'{q} vs {r}: {cat}'
+                pending.remove((q, r, prefix))
+                c = res['category'].value_counts()
+                print(f'  {q} vs {r}: ' + ', '.join(f'{k} {int(c.get(k, 0))}' for k in opt.SHARING))
+    run_comparisons()
+    for (name, tree), line in zip(rules, p['sets']):
+        sets[name] = _eval_set(tree, t, sets).astype(bool)
+        how[name] = line.partition('=')[2].strip()
+        run_comparisons()
+    if pending:
+        raise ValueError('compare: no set named ' + ', '.join(
+            sorted({x for q, r, _ in pending for x in (q, r) if x not in sets})))
+    for key, res in compared.items():
+        t[key] = res['category'].reindex(t.index)
+        t[key + ' matched'] = res['n_matched'].reindex(t.index).astype('Int64')
+        t[key + ' partner'] = res['partner'].reindex(t.index)
+    names = list(sets)
+    t['sets'] = [';'.join(n for n in names if sets[n].iat[i]) for i in range(len(t))]
+    out = t.reset_index()
+    ctx.table(out, 'protein_sets.csv', 'Protein groups and their sets', index=False,
+              item=('protein', 'Protein.Group'),
+              info='organism: species code(s) of the UniProt entry names (else the source '
+                   'report). source: the report(s) the group is in. n_peptides / n_precursors / '
+                   f'n_runs: identified at Q.Value and PG.Q.Value <= {p["id_qval"]:g}. '
+                   'contaminant: tagged by the contaminant FASTA. shared: a precursor also '
+                   'found by another search in the same run. sets: the named sets it is in. '
+                   '"A vs B": the group\'s category against set B (clean / mixed / degen / '
+                   'contaminant; blank if not in A); "A vs B matched": its precursors matching '
+                   'one of B; "A vs B partner": the group of B sharing most of them.')
+    sizes = pd.DataFrame({'set': names, 'rule': [how[n] for n in names],
+                          'protein_groups': [int(sets[n].sum()) for n in names]})
+    ctx.table(sizes, 'set_sizes.csv', 'Protein sets', index=False)
+    orgs = t['organism'].value_counts()
+    print(f'  {len(t)} protein groups; organisms: '
+          + ', '.join(f'{k} {v}' for k, v in orgs.head(8).items())
+          + ('' if len(orgs) <= 8 else ' ...'))
+    for n in names:
+        print(f'  set {n}: {int(sets[n].sum())} protein groups ({how[n]})')
+    ctx.summary = {'protein_groups': int(len(t)), 'organisms': {k: int(v) for k, v in orgs.items()},
+                   'sets': {n: int(sets[n].sum()) for n in names}, 'contaminant_tag': tag,
+                   'comparisons': {k: {c: int((v['category'] == c).sum()) for c in opt.SHARING}
+                                   for k, v in compared.items()}}
+
+
+def _psets(ctx):
+    """The Protein sets step's table, indexed by Protein.Group."""
+    t = pd.read_csv(ctx.inp('psets', 'protein_sets.csv'), dtype={'Protein.Group': str, 'sets': str},
+                    keep_default_na=False)
+    return t.set_index('Protein.Group')
+
+
+def _set_members(ctx, names):
+    """Protein groups in any of the named sets (Protein sets step above)."""
+    if not ctx.has('psets'):
+        raise ValueError('choosing protein sets needs a Protein sets step above')
+    t = _psets(ctx)
+    known = set(n for v in t['sets'] for n in v.split(';') if n)
+    sizes = pd.read_csv(ctx.inp('psets', 'set_sizes.csv'), keep_default_na=False)
+    known |= set(sizes['set'].astype(str))
+    bad = [n for n in names if n not in known]
+    if bad:
+        raise ValueError(f'no protein set named {", ".join(bad)} (sets: {", ".join(sorted(known))})')
+    want = set(names)
+    return set(t.index[[bool(want & set(v.split(';'))) for v in t['sets']]])
+
+
 def step_protein_select(ctx):
     """Protein groups removed by hand from the clean report (every precursor
     of theirs), before any run counts, normalisation or quantification."""
@@ -995,6 +1298,11 @@ def step_protein_select(ctx):
     reason = pd.Series('', index=groups, dtype=object)
     if only:
         reason[~groups.isin(keep)] = 'not in the chosen set'
+    if p.get('keep_sets'):
+        reason[(reason == '') & ~groups.isin(_set_members(ctx, p['keep_sets']))] = \
+            'not in the chosen protein sets'
+    if p.get('drop_sets'):
+        reason[groups.isin(_set_members(ctx, p['drop_sets']))] = 'in a removed protein set'
     reason[groups.isin(gone)] = 'removed by hand'
     removed = reason[reason != '']
     out = clean[~pg.isin(removed.index)]
@@ -1085,6 +1393,8 @@ def step_samples(ctx):
     runs.index.name = 'Run'
     runs['duplicate_of'] = info['duplicate_of'].reindex(runs.index)
     t = runs.join(_qc_metadata(runs.index, p))
+    if 'Source' in info:
+        t['source'] = info['Source'].reindex(t.index).fillna('')
     t['forced'] = ''
     t['kept'] = t['include'].astype(bool)
     t['reason'] = np.where(t['kept'], '', np.where(t['in_samples'], 'excluded in samples',
@@ -1332,6 +1642,11 @@ def step_feature_cut(ctx):
         reason[~cols.isin(only)] = 'not in the chosen set'
     else:
         reason[~cols.isin(auto)] = 'automatic cut'
+    if p.get('keep_sets'):
+        reason[(reason == '').to_numpy() & ~cols.isin(_set_members(ctx, p['keep_sets']))] = \
+            'not in the chosen protein sets'
+    if p.get('drop_sets'):
+        reason[cols.isin(_set_members(ctx, p['drop_sets']))] = 'in a dropped protein set'
     reason[cols.isin(drop)] = 'dropped by hand'
     kept = cols[(reason == '').to_numpy()]
     not_found = sorted(set(only + drop) - set(cols))
@@ -1876,6 +2191,299 @@ def step_enrich(ctx):
     if not out:
         print('  no DE comparisons; nothing to enrich')
     ctx.summary = {'analysis': p['analysis'], 'database': p['database'], 'comparisons': out}
+
+
+_SPECIES_ORGANISM = {'HUMAN': 'hsapiens', 'MOUSE': 'mmusculus', 'RAT': 'rnorvegicus',
+                     'DANRE': 'drerio', 'DROME': 'dmelanogaster', 'CAEEL': 'celegans'}
+
+
+def _run_groups(ctx, per, kept_only=True):
+    """{group label: [runs]} for per = run / condition / batch / source (from
+    the runs table above), or None for 'none' / 'all'."""
+    if per in ('none', 'all'):
+        return None
+    if not ctx.has('runs'):
+        raise ValueError(f'one list per {per} needs the Samples step above')
+    r = _runs(ctx)
+    if kept_only and 'kept' in r:
+        r = r[r['kept'].astype(bool)]
+    if per == 'run':
+        return {str(x): [str(x)] for x in r.index}
+    if per not in r:
+        raise ValueError(f'the runs table has no {per} column')
+    col = r[per].fillna('').astype(str).replace('', 'unknown')
+    return {g: list(map(str, idx)) for g, idx in col.groupby(col).groups.items()}
+
+
+def _enrich_ids(groups):
+    """Identifiers for enrich.r: each group's accessions without a source prefix."""
+    return [';'.join(strip_source(a) for a in str(g).split(';') if a) for g in groups]
+
+
+def step_set_enrich(ctx):
+    p = ctx.params
+    if not p['lists']:
+        raise ValueError('give the protein sets to test')
+    t = _psets(ctx)
+    gr = pd.read_parquet(ctx.inp('psets', 'group_runs.parquet'))
+    universe = (_set_members(ctx, [p['universe']]) if p['universe'].strip()
+                else set(gr['Protein.Group'].astype(str)))
+    groups = _run_groups(ctx, p['per'])
+    lists = {}
+    for name in p['lists']:
+        members = _set_members(ctx, [name]) & universe
+        if groups is None:
+            lists[name] = members
+            continue
+        for g, rs in groups.items():
+            seen = set(gr.loc[gr['Run'].isin(rs), 'Protein.Group'].astype(str))
+            lists[f'{name} {g}'] = members & seen
+    rp = dict(p, go_method='clusterprofiler')
+    out, files = {}, {}
+    for label, members in lists.items():
+        org = p['go_organism']
+        if org == 'auto':
+            codes = t.loc[t.index.isin(members), 'organism'].value_counts()
+            org = next((_SPECIES_ORGANISM[c] for c in codes.index if c in _SPECIES_ORGANISM), None)
+            if org is None:
+                print(f'  {label}: no known organism ({", ".join(codes.index[:3])}); skipped')
+                out[label] = 'no organism'
+                continue
+        if not members:
+            print(f'  {label}: empty')
+            out[label] = {'proteins': 0, 'terms': 0}
+            continue
+        safe = re.sub(r'[^A-Za-z0-9_.+-]+', '_', label)
+        try:
+            res, _ = _run_enrich_r(ctx, 'ora',
+                                   pd.DataFrame({'gene': _enrich_ids(sorted(members)),
+                                                 'direction': 'up'}),
+                                   f'set_{safe}', universe=_enrich_ids(sorted(universe)),
+                                   p=dict(rp, go_organism=org))
+        except Exception as exc:
+            print(f'  {label} failed: {exc}')
+            out[label] = 'failed'
+            continue
+        if not res.empty:
+            name = f'enrich_{safe}.tsv'
+            ctx.table(res, name, f'{p["database"]}: {label}', index=False,
+                      caption=f'Terms over-represented among the {len(members)} protein groups '
+                              f'of {label}, against '
+                              f'{p["universe"] or "every protein group identified"} '
+                              f'({len(universe)}); {org}.',
+                      info=_ora_info(rp))
+            files[label] = name
+        out[label] = {'proteins': int(len(members)), 'terms': int(len(res)), 'organism': org}
+        print(f'  {label}: {len(members)} protein groups -> {len(res)} terms ({org})')
+    opt.write_json(ctx.path('set_enrich.json'), {'lists': list(lists), 'files': files})
+    shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
+    ctx.summary = {'lists': out, 'universe': int(len(universe))}
+
+
+def _columns_of(ctx, per, kept_only):
+    """[(column label, runs)] for the set plots: runs (identified ones, kept
+    when there is a runs table) or groups of them."""
+    gr_runs = sorted(pd.read_parquet(ctx.inp('psets', 'group_runs.parquet'),
+                                     columns=['Run'])['Run'].astype(str).unique())
+    if ctx.has('runs'):
+        groups = _run_groups(ctx, per if per != 'all' else 'none', kept_only)
+        if per == 'all':
+            r = _runs(ctx)
+            rs = [x for x in r.index if not kept_only or bool(r.loc[x].get('kept', True))]
+            return [('all', list(map(str, rs)))]
+        return [(g, [x for x in rs if x in set(gr_runs)]) for g, rs in groups.items()]
+    if per not in ('run', 'all'):
+        raise ValueError(f'columns per {per} need the Samples step above')
+    return [('all', gr_runs)] if per == 'all' else [(x, [x]) for x in gr_runs]
+
+
+def plot_step_set_heatmap(ctx):
+    p = ctx.params
+    if not p['sets']:
+        raise ValueError('give the protein sets to show')
+    t = _psets(ctx)
+    members = _set_members(ctx, p['sets'])
+    gr = pd.read_parquet(ctx.inp('psets', 'group_runs.parquet'))
+    gr = gr[gr['Protein.Group'].astype(str).isin(members)]
+    cols = _columns_of(ctx, p['per'], p['kept_only'])
+    qty, prec = {}, {}
+    for label, rs in cols:
+        sub = gr[gr['Run'].isin(rs)]
+        g = sub.groupby('Protein.Group')
+        if 'log_maxlfq' in sub:
+            qty[label] = g['log_maxlfq'].mean() / np.log(2)
+        prec[label] = g['n_precursors'].sum() if p['per'] == 'run' else \
+            sub.groupby('Protein.Group')['n_precursors'].max()
+    labels = [c for c, _ in cols]
+    Q = pd.DataFrame(qty).reindex(columns=labels) if qty else pd.DataFrame(columns=labels)
+    P = pd.DataFrame(prec).reindex(columns=labels).fillna(0).astype(int)
+    rows = sorted(members & set(P.index))
+    Q, P = Q.reindex(rows), P.reindex(rows)
+    meta = t.reindex(rows)
+    wide = pd.DataFrame(index=pd.Index(rows, name='Protein.Group'))
+    for c in ('Protein.Names', 'Genes', 'organism', 'source', 'sets'):
+        if c in meta:
+            wide[c] = meta[c]
+    for c in [c for c in meta.columns if ' vs ' in c]:
+        wide[c] = meta[c]
+    wide['n_columns'] = (P > 0).sum(axis=1)
+    wide['mean_log2_maxlfq'] = Q.mean(axis=1)
+    for c in labels:
+        wide[f'log2 MaxLFQ {c}'] = Q[c] if c in Q else np.nan
+        wide[f'precursors {c}'] = P[c]
+    if p['order'] == 'name':
+        order = sorted(rows)
+    elif p['order'] == 'presence':
+        order = wide.sort_values(['n_columns', 'mean_log2_maxlfq'], ascending=False).index
+    else:
+        order = wide.sort_values('mean_log2_maxlfq', ascending=False).index
+    wide = wide.loc[order]
+    ctx.table(wide, 'set_quantities.csv', f'Protein groups of {", ".join(p["sets"])}',
+              item=('protein', None),
+              info='Per column (a run, or a group of runs: the mean over the runs identifying '
+                   'the protein group): log2 PG.MaxLFQ and the precursors identified (summed '
+                   'over runs for a run column, the most in any run for a group). n_columns: '
+                   'columns identifying it. "A vs B" columns: its shared-precursor category '
+                   '(Protein sets step).')
+    shown = list(order[:p['top_n']] if p['top_n'] else order)
+    if not shown:
+        print('  no protein groups to show')
+        return
+
+    def make():
+        H = Q.reindex(index=shown, columns=labels)
+        lab_col = {'genes': 'Genes', 'names': 'Protein.Names'}.get(p['label'])
+        ylab = [(str(meta.loc[g, lab_col]) if lab_col and str(meta.loc[g, lab_col]) not in
+                 ('', 'nan') else g) for g in shown]
+        fig, ax = plt.subplots(figsize=(max(5, 0.35 * len(labels) + 3),
+                                        max(3, 0.16 * len(shown) + 1.5)))
+        im = ax.imshow(H.to_numpy(float), aspect='auto', cmap='Blues', interpolation='nearest')
+        ax.set_facecolor('white')
+        ax.set_xticks(range(len(labels)), labels, rotation=90, fontsize=7)
+        ax.set_yticks(range(len(shown)), ylab, fontsize=6 if len(shown) > 40 else 8)
+        ax.grid(False)
+        hits.tag_grid(ax, im, rows=('protein', shown),
+                      cols=('run', labels) if p['per'] == 'run' else None)
+        fig.colorbar(im, ax=ax, label='log2 PG.MaxLFQ', shrink=0.6)
+        ax.set_title(f'{", ".join(p["sets"])}: {len(shown)} of {len(order)} protein groups',
+                     fontsize=10)
+        fig.tight_layout()
+        return fig
+    ctx.plot(make, 'set_heatmap.png', 'Protein set quantities',
+             caption='White: not identified in that column.',
+             info='log2 PG.MaxLFQ per protein group (rows) and run or group of runs (columns); '
+                  'the full table is set_quantities.csv.')
+
+
+def plot_step_set_summary(ctx):
+    p = ctx.params
+    t = _psets(ctx)
+    gr = pd.read_parquet(ctx.inp('psets', 'group_runs.parquet'))
+    sizes = pd.read_csv(ctx.inp('psets', 'set_sizes.csv'), keep_default_na=False)
+    cat, cats, what = _stack_of(ctx, t, sizes, p['compare'] or '')
+    if ' vs ' not in what:
+        raise ValueError('needs a shared-precursor comparison in the Protein sets step')
+    cat = cat.dropna()
+    gr = gr[gr['Protein.Group'].isin(cat.index)]
+    rows = []
+    for label, rs in _columns_of(ctx, p['per'], p['kept_only']):
+        sub = gr[gr['Run'].isin(rs)]
+        n = sub.groupby('Protein.Group')['n_precursors'].max()
+        for c in cats:
+            v = n[n.index.map(cat) == c].to_numpy(float)
+            v = v[v > 0]
+            rows.append({'group': label, 'category': c, 'protein_groups': int(len(v)),
+                         'geomean_precursors': float(np.exp(np.log(v).mean())) if len(v) else
+                         np.nan, 'median_precursors': float(np.median(v)) if len(v) else np.nan})
+    tab = pd.DataFrame(rows)
+    ctx.table(tab, 'precursors_per_group.csv', 'Precursors per protein group', index=False,
+              info='Per group of runs and category: protein groups identified, and the '
+                   'geometric mean / median of their precursors (the most in any run of the '
+                   'group).')
+    cats = [c for c in cats if tab.loc[tab['category'] == c, 'protein_groups'].sum()]
+
+    def make():
+        M = tab.pivot(index='group', columns='category', values='geomean_precursors')
+        M = M.reindex(columns=cats)
+        fig, ax = plt.subplots(figsize=(1.3 * len(cats) + 3, 0.4 * len(M) + 1.6))
+        im = ax.imshow(M.to_numpy(float), aspect='auto', cmap='YlOrRd')
+        for i in range(M.shape[0]):
+            for j in range(M.shape[1]):
+                v = M.iat[i, j]
+                if np.isfinite(v):
+                    ax.text(j, i, f'{v:.2f}', ha='center', va='center', fontsize=8)
+        ax.set_xticks(range(len(cats)), cats)
+        ax.set_yticks(range(len(M)), M.index, fontsize=8)
+        ax.grid(False)
+        fig.colorbar(im, ax=ax, label='geometric mean', shrink=0.7)
+        ax.set_title(f'{what.split(":")[0]}: precursors per protein group', fontsize=10)
+        fig.tight_layout()
+        return fig
+    ctx.plot(make, 'precursors_per_group.png', 'Precursors per protein group',
+             info='Geometric mean of the precursors identified per protein group, by '
+                  'shared-precursor category (columns) and group of runs (rows).')
+
+
+def plot_step_set_enrich(ctx):
+    p = ctx.params
+    info = opt.read_json(ctx.inp('set_enrich', 'set_enrich.json'), {}) or {}
+    terms = {}
+    for label in info.get('lists', []):
+        f = info.get('files', {}).get(label)
+        terms[label] = (pd.read_csv(ctx.inp('set_enrich', f), sep='\t') if f
+                        else pd.DataFrame(columns=['ID', 'Description', 'p.adjust']))
+    labels = [k for k in terms]
+    if not labels:
+        raise ValueError('no lists in the Set enrichment step')
+    ids = {k: set(v['ID']) if 'ID' in v else set() for k, v in terms.items()}
+    n = len(labels)
+    M = np.array([[len(ids[a] & ids[b]) / len(ids[a]) if ids[a] else 0 for b in labels]
+                  for a in labels])
+    ctx.table(pd.DataFrame(M, index=labels, columns=labels), 'term_overlap.csv',
+              'Shared terms between lists',
+              info='Row, column: the fraction of the row list\'s terms also significant for '
+                   'the column list.')
+
+    def make_overlap():
+        fig, ax = plt.subplots(figsize=(0.9 * n + 3, 0.8 * n + 1.8))
+        im = ax.imshow(M, vmin=0, vmax=1, cmap='Blues')
+        for i in range(n):
+            for j in range(n):
+                ax.text(j, i, str(len(ids[labels[i]] & ids[labels[j]])), ha='center',
+                        va='center', fontsize=8, color='white' if M[i, j] > 0.55 else 'black')
+        ax.set_xticks(range(n), labels, rotation=45, ha='right', fontsize=8)
+        ax.set_yticks(range(n), [f'{k} ({len(ids[k])})' for k in labels], fontsize=8)
+        ax.grid(False)
+        fig.colorbar(im, ax=ax, label='fraction of row terms in column', shrink=0.7)
+        ax.set_title('Shared significant terms (cells: count)', fontsize=10)
+        fig.tight_layout()
+        return fig
+    ctx.plot(make_overlap, 'term_overlap.png', 'Shared terms between lists',
+             info='Cell (row, column): the fraction of the row list\'s significant terms that '
+                  'are also significant for the column list; the number is the count.')
+
+    def make_top():
+        rows = []
+        for k in labels:
+            d = terms[k]
+            if d.empty or 'p.adjust' not in d:
+                continue
+            for _, r in d.nsmallest(p['top_n'], 'p.adjust').iterrows():
+                rows.append((k, str(r.get('Description', r.get('ID'))), float(r['p.adjust'])))
+        if not rows:
+            raise ValueError('no significant terms')
+        fig, ax = plt.subplots(figsize=(9, 0.25 * len(rows) + 1.5))
+        y = np.arange(len(rows))
+        ax.barh(y, [-np.log10(max(v, 1e-300)) for _, _, v in rows],
+                color=[plt.get_cmap('tab10')(labels.index(k) % 10) for k, _, _ in rows])
+        ax.set_yticks(y, [f'{d[:60]}  [{k}]' for k, d, _ in rows], fontsize=7)
+        ax.invert_yaxis()
+        ax.set_xlabel('-log10 adjusted p')
+        ax.grid(axis='y', visible=False)
+        fig.tight_layout()
+        return fig
+    ctx.plot(make_top, 'top_terms.png', 'Top terms per list',
+             info=f'The {p["top_n"]} most significant terms of each list.')
 
 
 def step_cluster_profiles(ctx):
@@ -2461,6 +3069,131 @@ def plot_step_sample_corr(ctx):
                  'replicates should form bright blocks.')
 
 
+_SHARING_COLOURS = {'clean': '#4878CF', 'mixed': '#F0A830', 'degen': '#D65F5F',
+                    'contaminant': '#AAAAAA', 'other': '#DDDDDD'}
+
+
+def _psets_full(ctx):
+    t = _psets(ctx)
+    return t, pd.read_csv(ctx.inp('psets', 'set_sizes.csv'), keep_default_na=False)
+
+
+def _stack_of(ctx, t, sizes, stack):
+    """(category per protein group, category order, title) for plot_set_counts."""
+    comps = [c for c in t.columns if ' vs ' in c and not c.endswith((' matched', ' partner'))]
+    stack = (stack or '').strip()
+    if not stack and comps:
+        stack = comps[0]
+    if ' vs ' in stack:
+        key = ' '.join(stack.split())
+        if key not in comps:
+            raise ValueError(f'no comparison {key!r} in the Protein sets step '
+                             f'(comparisons: {", ".join(comps) or "none"})')
+        cat = t[key].fillna('').astype(str)
+        return cat.where(cat != '', None), list(opt.SHARING), f'{key}: shared precursors'
+    names = stack.split() if stack else sorted(set(t['organism']))
+    if not stack:
+        cat = t['organism'].astype(str)
+        return cat, names, 'organism'
+    known = set(sizes['set'].astype(str))
+    bad = [n for n in names if n not in known]
+    if bad:
+        raise ValueError(f'no protein set named {", ".join(bad)}')
+    member = t['sets'].str.split(';')
+    cat = pd.Series('other', index=t.index, dtype=object)
+    for n in reversed(names):
+        cat[member.map(lambda xs, n=n: n in xs)] = n
+    return cat, names + ['other'], 'protein set'
+
+
+def plot_step_set_counts(ctx):
+    p = ctx.params
+    t, sizes = _psets_full(ctx)
+    gr = pd.read_parquet(ctx.inp('psets', 'group_runs.parquet'))
+    cat, cats, what = _stack_of(ctx, t, sizes, p['stack'])
+    if p['only']:
+        members = _set_members(ctx, p['only'])
+        cat = cat[cat.index.isin(members)]
+    gr = gr[gr['Protein.Group'].isin(cat.dropna().index)].copy()
+    gr['category'] = gr['Protein.Group'].map(cat)
+    gr['single'] = gr['n_peptides'] == 1
+    runs = sorted(gr['Run'].unique())
+    meta = None
+    if ctx.has('runs'):
+        meta = _runs(ctx)
+        if p['kept_only'] and 'kept' in meta:
+            runs = [r for r in runs if r in meta.index and bool(meta.loc[r, 'kept'])]
+    block = pd.Series('', index=runs, dtype=object)
+    if meta is not None and p['group_by'] != 'none' and p['group_by'] in meta:
+        block = meta[p['group_by']].reindex(runs).fillna('').astype(str)
+    runs = sorted(runs, key=lambda r: (block[r], r))
+    gr = gr[gr['Run'].isin(runs)]
+    val = 'n_peptides' if p['unit'] == 'peptides' else None
+    agg = (gr.assign(v=gr[val] if val else 1)
+             .groupby(['Run', 'category', 'single'])['v'].sum().unstack(fill_value=0))
+    for c in (True, False):
+        if c not in agg:
+            agg[c] = 0
+    cats = [c for c in cats if c in set(gr['category'])] + sorted(set(gr['category']) - set(cats))
+    colours = dict(_SHARING_COLOURS)
+    pal = plt.get_cmap('tab10')
+    for i, c in enumerate(x for x in cats if x not in colours):
+        colours[c] = pal(i % 10)
+    table = agg.reset_index().rename(columns={True: 'single_peptide', False: 'multi_peptide'})
+    table['total'] = table['single_peptide'] + table['multi_peptide']
+    table['block'] = table['Run'].map(block)
+    ctx.table(table, 'set_counts.csv', 'Counts per run and category', index=False,
+              item=('run', 'Run'),
+              info=f'Per run and {what}: {"peptides" if val else "protein groups"} identified '
+                   'in the run, split by whether the group has a single peptide in that run.')
+
+    def make():
+        fig, ax = plt.subplots(figsize=(max(8, 0.3 * len(runs) + 3), 5))
+        x = np.arange(len(runs))
+        bottom = np.zeros(len(runs))
+        for c in cats:
+            multi = np.array([agg[False].get((r, c), 0) for r in runs], float)
+            single = np.array([agg[True].get((r, c), 0) for r in runs], float)
+            if not p['single']:
+                multi, single = multi + single, np.zeros(len(runs))
+            ax.bar(x, multi, bottom=bottom, color=colours[c], label=c, width=0.8)
+            bottom += multi
+            if single.any():
+                ax.bar(x, single, bottom=bottom, color=colours[c], width=0.8, hatch='///',
+                       edgecolor='white', linewidth=0)
+                bottom += single
+        hits.tag_bands(ax, 'x', 'run', runs)
+        ax.set_xticks(x, runs, rotation=90, fontsize=6)
+        ax.set_xlim(-0.6, len(runs) - 0.4)
+        ax.set_ylabel('peptides' if val else 'protein groups')
+        top = bottom.max() if len(bottom) else 1
+        ax.grid(axis='x', visible=False)
+        segs = plotting_segments(list(block[runs]))
+        for a, b, v in segs if len(segs) > 1 else []:
+            if v:
+                if a:
+                    ax.axvline(a - 0.5, color='#888888', lw=0.8, ls=':')
+                ax.text((a + b - 1) / 2, top * 1.02, v, ha='center', va='bottom', fontsize=8)
+        ax.set_ylim(0, top * 1.1 if top else 1)
+        handles, labels = ax.get_legend_handles_labels()
+        if p['single']:
+            from matplotlib.patches import Patch
+            handles.append(Patch(facecolor='#BBBBBB', hatch='///', edgecolor='white'))
+            labels.append('single peptide in the run')
+        ax.legend(handles, labels, fontsize=8, frameon=False, loc='upper left',
+                  bbox_to_anchor=(1.0, 1.0))
+        ax.spines[['top', 'right']].set_visible(False)
+        ax.set_title(f'{"Peptides" if val else "Protein groups"} per run by {what}', fontsize=11)
+        fig.tight_layout()
+        return fig
+    ctx.plot(make, 'set_counts.png', f'Per run by {what}',
+             caption='Hatched: protein groups with a single peptide in that run.' if p['single']
+             else '',
+             info='One bar per run; colours: categories of the protein groups identified in it. '
+                  'clean: no precursor matches the reference set; mixed: some do; degen: all '
+                  'do; contaminant: from the contaminant FASTA.')
+
+
 def plot_step_runs_per_protein(ctx):
     sel = _selection_matrix(_qcmat(ctx), _samples(ctx), ctx.per_channel)
     ctx.fig(plot_runs_per_protein(sel), 'runs_per_protein.png', 'Runs per protein',
@@ -2533,20 +3266,40 @@ def plot_step_id_overlap(ctx):
     and after the QC cuts (dropped runs; proteins outside the feature cut)."""
     p = ctx.params
     clean = _clean(ctx)
+    restricted = ''
+    if p.get('only_sets'):
+        members = _set_members(ctx, p['only_sets'])
+        clean = clean[clean['Protein.Group'].astype(str).isin(members)]
+        restricted = f'only protein groups in {", ".join(p["only_sets"])}'
     unit = _ms_unit(clean, ctx.per_channel)
     runs = _runs(ctx)
-    cond = (runs['condition'].fillna('unknown').astype(str) if 'condition' in runs
+    gcol = p.get('group_by') or 'condition'
+    cond = (runs[gcol].fillna('unknown').replace('', 'unknown').astype(str) if gcol in runs
             else pd.Series('unknown', index=runs.index))
+    gname = {'condition': 'conditions', 'batch': 'batches', 'source': 'sources',
+             'subject': 'subjects'}[gcol]
+    by_acc = p.get('match') == 'accession'
     kept = runs.index[runs['kept'].astype(bool)]
     dropped = runs.index[~runs['kept'].astype(bool)]
     # One pass over the report per level; every matrix below is a row / column
     # subset of these incidence matrices.
-    inc = {col: id_incidence(clean, unit, col, p['id_qval'], p['id_qval'])
+    def frame(col):
+        # Accession level: a group counts once per accession (strip any source prefix).
+        if col != 'Protein.Group' or not by_acc:
+            return clean
+        acc = clean['Protein.Group'].astype(str).str.split(';').map(
+            lambda xs: sorted({strip_source(a) for a in xs if a}))
+        return clean.assign(**{'Protein.Group': acc}).explode('Protein.Group')
+    inc = {col: id_incidence(frame(col), unit, col, p['id_qval'], p['id_qval'])
            for _, col, _ in _OVERLAP_LEVELS}
     cuts = [f'{len(dropped)} of {len(runs)} runs dropped']
+    if restricted:
+        cuts.insert(0, restricted)
     prot = None
     if ctx.has('features'):
         prot = set(map(str, _kept_proteins(ctx)))
+        if by_acc:
+            prot = {strip_source(a) for g in prot for a in g.split(';') if a}
         pg = inc['Protein.Group'][2]
         cuts.append(f'{int((~pg.isin(prot)).sum())} protein groups removed by '
                     'the feature cut (with their precursors)')
@@ -2577,7 +3330,8 @@ def plot_step_id_overlap(ctx):
             groups = {r: cond.get(r, 'unknown') for r in o}
             cf, cs, cn = overlap_from_incidence(m, o, groups=groups)
             cond_panels.setdefault(level, []).append(
-                {'frac': cf, 'n': cn, 'title': f'{what.capitalize()}, {label}'})
+                {'frac': cf, 'n': cn, 'title': f'{what.capitalize()}, {label}'
+                 + (' (by accession)' if by_acc and col == 'Protein.Group' else '')})
             long_cond.append(_overlap_long(cf, cs, cn, level, stage))
             summary[f'{level}_{stage}'] = int((np.asarray(m.sum(axis=0)).ravel() > 0).sum())
         vmin = _overlap_vmin([q['frac'] for q in run_panels])
@@ -2599,14 +3353,16 @@ def plot_step_id_overlap(ctx):
     allc = [q for v in cond_panels.values() for q in v]
     vmin = _overlap_vmin([q['frac'] for q in allc])
     ctx.plot(lambda: plot_id_overlap(allc, 'identifications', ncol=2, vmin=vmin),
-             'overlap_conditions.png', 'Shared identifications between conditions',
+             'overlap_conditions.png', f'Shared identifications between {gname}',
              caption=f'Before and after the QC cuts ({cuts}).',
-             info='A condition identifies a protein group (precursor) when any of its '
-                  f'{unit_name}s does. Cell (row, column): the fraction of the column '
-                  'condition\'s identifications also identified in the row condition. '
-                  'Labels: condition and its number of identifications.')
+             info=f'A group of {unit_name}s ({gcol}) identifies a protein group (precursor) '
+                  f'when any of its {unit_name}s does. Cell (row, column): the fraction of the '
+                  'column group\'s identifications also identified in the row group. '
+                  f'Labels: {gcol} and its number of identifications.'
+                  + (' Protein groups by accession: groups sharing an accession count as one.'
+                     if by_acc else ''))
     ctx.table(pd.concat(long_cond, ignore_index=True), 'overlap_conditions.csv',
-              'Shared identifications between conditions', index=False,
+              f'Shared identifications between {gname}', index=False,
               info='level: protein_groups or precursors; stage: before or after the QC cuts. '
                    'shared: identified in both row and column; fraction = shared / n_column, '
                    'the fraction of the column condition\'s identifications found in the row '
@@ -3051,6 +3807,7 @@ STEP_FUNCS = {
     'read': step_read, 'channel_norm': step_channel_norm, 'channel_split': step_channel_split,
     'precursor_filter': step_precursor_filter, 'peptide_filter': step_peptide_filter,
     'contaminants': step_contaminants, 'protein_select': step_protein_select,
+    'protein_sets': step_protein_sets,
     'samples': step_samples, 'run_filter': step_run_filter,
     'run_cut': step_run_cut, 'qc_matrix': step_qc_matrix, 'outlier_qc': step_outlier_qc,
     'feature_cut': step_feature_cut, 'normalize': step_normalize, 'quant': step_quant,
@@ -3060,6 +3817,9 @@ STEP_FUNCS = {
     'turnover_fit': step_turnover_fit, 'growth_rate': step_growth_rate,
     'turnover_rates': step_turnover_rates,
     'plot_ids': plot_step_ids, 'plot_quantities': plot_step_quantities,
+    'plot_set_counts': plot_step_set_counts, 'plot_set_heatmap': plot_step_set_heatmap,
+    'plot_set_summary': plot_step_set_summary, 'plot_set_enrich': plot_step_set_enrich,
+    'set_enrich': step_set_enrich,
     'plot_pg_counts': plot_step_pg_counts, 'plot_pg_hist': plot_step_pg_hist,
     'plot_id_depth': plot_step_id_depth, 'plot_missingness': plot_step_missingness,
     'plot_missing_vs_intensity': plot_step_missing_vs_intensity, 'plot_cv': plot_step_cv,

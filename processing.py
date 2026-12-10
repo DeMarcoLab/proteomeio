@@ -52,6 +52,95 @@ def fromreport(report,
     return df
 
 
+# Several reports analysed together
+def strip_source(acc):
+    """An accession without the "label:" prefix that combine_reports gives
+    the protein groups found by more than one search."""
+    acc = str(acc)
+    head, sep, tail = acc.partition(':')
+    return tail if sep and head and '(' not in head and '|' not in head else acc
+
+
+def combine_reports(frames, mode='merge'):
+    """One report from several, given as ``[(label, df)]``.
+
+    One frame is returned unchanged. Otherwise every row gets ``Source`` (its
+    report's label) and:
+
+    - ``mode='distinct'``: different runs; ``Run`` becomes ``label/run``.
+    - ``mode='merge'``: the same runs searched separately (e.g. one FASTA per
+      organism), matched by run name. A protein group found by more than one
+      search is renamed per search, each accession prefixed ``label:``, so the
+      searches' groups stay apart. A precursor id found by more than one
+      search is renamed ``label:id`` in each (anywhere in the report), and
+      ``Shared.Sources`` lists, per row, the searches that found that
+      precursor in that run when more than one did (else ''). Every row keeps
+      its id in ``Precursor.Original``.
+
+    Returns ``(df, info)``; info has per-source runs and the counts of shared
+    protein groups and precursors.
+    """
+    if len(frames) == 1:
+        label, df = frames[0]
+        return df, {'sources': [label]}
+    dfs = []
+    for label, df in frames:
+        df = df.copy()
+        df['Run'] = df['Run'].astype(str)
+        df['Source'] = label
+        dfs.append(df)
+    labels = [lab for lab, _ in frames]
+    info = {'sources': labels, 'mode': mode,
+            'runs_per_source': {lab: int(d['Run'].nunique()) for lab, d in zip(labels, dfs)}}
+    if mode == 'distinct':
+        for lab, d in zip(labels, dfs):
+            d['Run'] = lab + '/' + d['Run']
+        return pd.concat(dfs, ignore_index=True), info
+    if mode != 'merge':
+        raise ValueError(f'unknown combine mode {mode!r}')
+    run_sets = [set(d['Run'].unique()) for d in dfs]
+    every = set.intersection(*run_sets)
+    info['runs_in_every_source'] = len(every)
+    info['runs_in_some_sources'] = {lab: sorted(rs - every) for lab, rs in zip(labels, run_sets)
+                                   if rs - every}
+
+    def _in_several(col):
+        u = pd.concat([d[[col, 'Source']].drop_duplicates() for d in dfs])
+        n = u.groupby(col)['Source'].nunique()
+        return set(n.index[n > 1])
+    groups = _in_several('Protein.Group')
+    precs = _in_several('Precursor.Id')
+    key = ['Run', 'Precursor.Id'] + (['Channel'] if all('Channel' in d for d in dfs) else [])
+    trip = pd.concat([d.loc[d['Precursor.Id'].isin(precs), key + ['Source']].drop_duplicates()
+                      for d in dfs])
+    trip['Source'] = pd.Categorical(trip['Source'], categories=labels)
+    shared = (trip.sort_values('Source').groupby(key, observed=True)['Source']
+              .agg(lambda x: ','.join(x.astype(str)) if len(x) > 1 else ''))
+    shared = shared[shared != ''].rename('Shared.Sources').reset_index()
+    for k in key:
+        shared[k] = shared[k].astype(object)
+    out = []
+    for lab, d in zip(labels, dfs):
+        d['Precursor.Original'] = d['Precursor.Id']
+        if 'Channel' in key:
+            d['Channel'] = d['Channel'].astype(object)
+        d = d.merge(shared, on=key, how='left')
+        d['Shared.Sources'] = d['Shared.Sources'].fillna('')
+        m = d['Precursor.Id'].isin(precs)
+        d.loc[m, 'Precursor.Id'] = lab + ':' + d.loc[m, 'Precursor.Id'].astype(str)
+        m = d['Protein.Group'].isin(groups)
+        for col in ('Protein.Group', 'Protein.Ids'):
+            if col in d and m.any():
+                d.loc[m, col] = d.loc[m, col].astype(str).map(
+                    lambda g: ';'.join(f'{lab}:{a}' for a in g.split(';') if a))
+        out.append(d)
+    df = pd.concat(out, ignore_index=True)
+    info['shared_protein_groups'] = len(groups)
+    info['shared_precursor_ids'] = len(precs)
+    info['shared_precursor_rows'] = int((df['Shared.Sources'] != '').sum())
+    return df, info
+
+
 # Clean DIA-NN report
 def cleanreport(df,
                 lib_pg_qval=0.01,
@@ -2706,7 +2795,7 @@ def size_slopes_for(groups, reference='rpe', path=None):
     rows = {}
     for pg, genes in zip(groups['Protein.Group'], groups.get('Genes', pd.Series(
             [''] * len(groups), index=groups.index))):
-        accs = [a.split('-')[0] for a in str(pg).split(';')]
+        accs = [strip_source(a).split('-')[0] for a in str(pg).split(';')]
         hit = {by_acc[a] for a in accs if a in by_acc}
         how = 'accession'
         if not hit:

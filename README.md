@@ -117,13 +117,14 @@ that read it, and independent ones still run.
 
 | Step | Reads | Does |
 |---|---|---|
-| `read` | report | read the report, drop runs by name; channels, duplicate runs |
+| `read` | report | read the report (or several, merged or as distinct runs), drop runs by name; channels, duplicate runs |
 | `channel_norm` *(multiplexed)* | report | normalise every channel on a spike-in channel |
 | `channel_split` *(multiplexed)* | report | per-channel samples, or total protein (summed channels); fork it to analyse both |
 | `precursor_filter` | report | q-value filters, log transform |
 | `peptide_filter` | clean | proteotypic, minimum peptides, unmodified, charges |
 | `contaminants` | clean | contaminant protein groups and groups sharing their precursors |
-| `protein_select` *(skipped by default)* | clean | removes protein groups by hand from the data (whole group ids, or any accession in a group): `removed_proteins.csv` |
+| `protein_sets` *(skipped by default)* | clean | named sets of protein groups (organism, source, name, counts, rules) and shared-precursor categories between sets: `protein_sets.csv` |
+| `protein_select` *(skipped by default)* | clean | removes protein groups by hand from the data (whole group ids, any accession in a group, or whole protein sets): `removed_proteins.csv` |
 | `samples` | clean | samples table (condition, batch, subject, covariates, pulse time, include), overrides, identification counts |
 | `run_filter` | runs | duplicate runs, minimum proteins |
 | `run_cut` | runs | smooth-min / GMM / manual cut on identifications |
@@ -135,6 +136,7 @@ that read it, and independent ones still run.
 | `de_fit` | qcmat, quant | limpa `dpcDE` (limma for imputed matrices): pairwise / reference / vs-mean / custom contrasts, subject blocking, sample covariates, `treat`, p-adjust method, minimum observations |
 | `correct` | quant (de) | regress batch / missingness / covariates out (coefficients from the DE fit, or its own regression), SEs propagated |
 | `enrich` | de | ORA or GSEA on GO / KEGG / Reactome (clusterProfiler), or g:Profiler ORA |
+| `set_enrich` | psets | ORA of protein sets (optionally per run / condition / batch / source) against a background set |
 | `cluster_profiles` | de, quant | k-means / hierarchical clusters of condition-mean profiles |
 | `rna_load` | quant, qcmat | RNA table (counts / TPM / log): samples table with conditions and matched protein runs; protein groups mapped to genes (report `Genes`) |
 | `rna_corr` | rna, quant | protein vs RNA: mean abundance, condition fold changes (vs the other shared conditions), PC loadings alignment, per-gene correlation and sample matching over matched samples |
@@ -206,6 +208,49 @@ proteins that should not be there), use **Manual protein removal**
 `Protein.Group` ids. With `member`, any accession in a group matches. Every
 precursor of the removed groups leaves the report, so later steps run without
 them, including run counts, normalisation, quantification and the DE fit.
+
+### Several reports, protein sets and organisms
+
+**Several reports.** The Read report step takes further reports (`more_reports`,
+one per line: a path or `label = path`; labels default to the report's folder
+name). `combine: merge` is for the same raw files searched separately (e.g. one
+FASTA per organism): runs are matched by name and their identifications pooled.
+A protein group found by more than one search is renamed `label:accession` per
+search, and a precursor found by more than one search is kept once per search
+(its id prefixed `label:`), with `Shared.Sources` naming the searches that found
+it in that run and `Precursor.Original` its id. Each search was normalised by
+DIA-NN on its own, so use the Normalisation step (the UI turns it on).
+`combine: distinct` keeps every run, named `label/run`. Either way every row has
+`Source`, and the runs tables have a `source` column (the samples table can
+set batch or condition from it).
+
+**Protein sets** (`protein_sets`) label protein groups without removing them.
+Every group gets its organism (the UniProt species codes of its entry names,
+e.g. `ALBU_HUMAN` → HUMAN, joined by `+` for mixed groups; else its source),
+source, identified peptides / precursors / runs, and contaminant and shared
+flags. With `auto_sets` there is one set per organism and per source. Further
+sets are `name = rule` lines: `organism:X`, `source:X`, `contains:text`,
+`regex:pattern`, `ids:A,B`, `contaminant`, `shared`, `peptides<=1` (also
+`precursors`, `runs`; `<= >= < > =`) and `set:name`, combined with `&`, `|`,
+`not` and brackets.
+`compare` lines (`dros vs human`) classify each group of the first set by its
+precursors matching those of the second set's groups (m/z ± ppm and RT.Start /
+RT.Stop ± tolerance, or the same precursor; within a run or across runs): clean
+(none), mixed (some), degen (all), contaminant. This gives the sets
+`dros.clean`, `dros.mixed`, ..., the columns `dros vs human`,
+`... matched` and `... partner` (the group sharing most precursors), and later
+rules can use the new sets.
+
+Sets are used by: Manual protein removal and the feature cut (`keep_sets`,
+`drop_sets`, e.g. one organism per branch for its own quantification and DE),
+`set_enrich`, Shared identifications (`only_sets`, `group_by` condition / batch /
+source / subject, `match` by accession) and the plots `plot_set_counts`
+(groups or peptides per run stacked by category or set, single-peptide groups
+hatched, blocks by batch / condition / source), `plot_set_heatmap`
+(PG.MaxLFQ of sets across runs or groups, and a wide table with precursors per
+column and categories), `plot_set_summary` (geometric mean precursors per group
+by category) and `plot_set_enrich` (overlap of significant terms between lists,
+top terms). Selections in plots can be saved as a set from the UI.
 
 ### RNA alongside the proteins
 

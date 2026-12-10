@@ -105,6 +105,25 @@ STEPS = [
          {'key': 'contam_keywords', 'label': 'Exclude runs whose names contain',
           'type': 'list', 'default': DEFAULT_CONTAM_KEYWORDS,
           'help': 'Blanks and washes. Clear it to keep every run.'},
+         {'key': 'more_reports', 'label': 'Further reports', 'type': 'lines', 'default': [],
+          'key_default': True,
+          'placeholder': 'human = /path/to/human/final/report.parquet',
+          'help': 'Other DIA-NN reports to analyse together with this one, one per line: '
+                  'a path, or "label = path". Every precursor row keeps the label of its '
+                  'report (Source). Labels default to the report\'s folder name.'},
+         {'key': 'combine', 'label': 'Combine the reports', 'type': 'enum', 'default': 'merge',
+          'key_default': True, 'choices': ['merge', 'distinct'],
+          'labels': {'merge': 'Same runs: match runs by name, pool their identifications',
+                     'distinct': 'Different runs: keep every run, named label/run'},
+          'help': 'Merge: the same raw files searched separately (e.g. one FASTA per '
+                  'organism). Protein groups found by more than one search get a "label:" '
+                  'prefix; a precursor found by more than one search in a run is kept once '
+                  'per search and flagged (Shared.Sources). Each search was normalised by '
+                  'DIA-NN on its own, so use the Normalisation step. Distinct: different '
+                  'runs, e.g. other dates; the source is a column of the samples table.'},
+         {'key': 'report_label', 'label': 'Label of this report', 'type': 'text',
+          'default': '', 'key_default': True, 'placeholder': 'its folder name',
+          'advanced': True, 'help': 'Only used with further reports.'},
      ]},
     {'id': 'channel_norm', 'title': 'Spike-in normalisation', 'kind': 'data', 'code': 1,
      'needs': ['report'], 'provides': ['report'], 'skip': 'identity', 'multiplex': True,
@@ -171,8 +190,62 @@ STEPS = [
           'help': 'auto detects Cont_ (0602_Universal_Contaminants) or cRAP; must match '
                   'the search FASTA.'},
      ]},
+    {'id': 'protein_sets', 'title': 'Protein sets', 'kind': 'data', 'code': 1,
+     'needs': ['clean'], 'provides': ['psets'], 'skip': 'off',
+     'short': '{sets}',
+     'desc': 'Name sets of protein groups (by organism, source report, name, peptide count, '
+             '...) without removing anything. Later steps use them: Manual protein removal and '
+             'the feature cut keep or drop whole sets (e.g. one organism per branch). The '
+             'table lists every protein group with its organism, source, peptide and '
+             'precursor counts, contaminant flag and the sets it is in.',
+     'fields': [
+         {'key': 'sets', 'label': 'Sets, one per line: name = rule', 'type': 'lines',
+          'default': [],
+          'placeholder': 'dros = organism:DROME\nsingle = set:dros & peptides<=1\n'
+                         'ribo = contains:ribosomal & not contaminant',
+          'help': 'Rules: organism:HUMAN (UniProt name suffix, e.g. ALBU_HUMAN; a group with '
+                  'several organisms has them joined by +), source:label (the Read step\'s '
+                  'reports), contains:text (in the group, names or genes; any case; quote '
+                  'text with spaces), regex:pattern, ids:A,B (whole groups or accessions), '
+                  'contaminant, shared (a precursor also found by another search), '
+                  'peptides / precursors / runs with <=, >=, <, >, = and a number, '
+                  'set:name (an earlier set). Combine with &, |, not and brackets.'},
+         {'key': 'auto_sets', 'label': 'Also one set per organism and per source report',
+          'type': 'bool', 'default': True,
+          'help': 'Named by the organism code (HUMAN, DROME, ...) and the report label; a set '
+                  'of the same name above takes precedence.'},
+         {'key': 'compare', 'label': 'Shared precursors, one comparison per line: set vs set',
+          'type': 'lines', 'default': [], 'placeholder': 'dros vs human',
+          'help': 'Each protein group of the first set is classified by how many of its '
+                  'precursors match a precursor of a group of the second set: clean (none), '
+                  'mixed (some), degen (all); contaminant groups are "contaminant". Gives the '
+                  'sets first.clean, first.mixed, first.degen (first.vs.second.clean ... when '
+                  'a set is compared more than once), which later rules can use, and the '
+                  'group of the second set sharing most precursors (partner).'},
+         {'key': 'match', 'label': 'Precursors match by', 'type': 'enum', 'default': 'mz_rt',
+          'choices': ['mz_rt', 'precursor'],
+          'labels': {'mz_rt': 'm/z and retention-time window (co-eluting interference)',
+                     'precursor': 'Same precursor (sequence, modifications, charge)'},
+          'help': 'm/z and RT: within the ppm tolerance, RT.Start and RT.Stop each within the '
+                  'RT tolerance, as for contaminant removal. Same precursor: only for separate '
+                  'searches (one search gives each precursor one protein group).'},
+         {'key': 'ppm', 'label': 'm/z tolerance (ppm)', 'type': 'float', 'default': 12.0,
+          'when': {'match': 'mz_rt'}},
+         {'key': 'rt_tol', 'label': 'RT tolerance (min)', 'type': 'float', 'default': 0.5,
+          'when': {'match': 'mz_rt'}},
+         {'key': 'within', 'label': 'Match precursors', 'type': 'enum', 'default': 'run',
+          'choices': ['run', 'all'],
+          'labels': {'run': 'Within the same run', 'all': 'Across all runs'},
+          'help': 'Across all runs: for reports of different runs (distinct sources). A '
+                  'precursor counts as matched if it matches in any run.'},
+         {'key': 'contam_tag', 'label': 'Contaminant tag', 'type': 'enum', 'default': 'auto',
+          'choices': ['auto', 'Cont_', 'cRAP'], 'advanced': True},
+         {'key': 'id_qval', 'label': 'Count identifications at Q.Value and PG.Q.Value <=',
+          'type': 'float', 'default': 0.01, 'advanced': True,
+          'help': 'For the peptide, precursor and run counts.'},
+     ]},
     {'id': 'protein_select', 'title': 'Manual protein removal', 'kind': 'data', 'code': 1,
-     'needs': ['clean'], 'provides': ['clean'], 'skip': 'identity',
+     'needs': ['clean', 'psets?'], 'new_needs': ['psets'], 'provides': ['clean'], 'skip': 'identity',
      'short': 'remove {drop_proteins}, keep only {only_proteins}',
      'desc': 'Remove protein groups by hand from the data itself, before runs are counted '
              'and proteins normalised or quantified: contaminants the search FASTA does not '
@@ -187,6 +260,12 @@ STEPS = [
          {'key': 'only_proteins', 'label': 'Keep only these protein groups', 'type': 'list',
           'default': [], 'placeholder': 'all',
           'help': 'Blank: every protein group (minus the removed ones).'},
+         {'key': 'keep_sets', 'label': 'Keep only the protein sets', 'type': 'list',
+          'default': [], 'key_default': True, 'placeholder': 'all',
+          'help': 'Names from the Protein sets step above (e.g. DROME): every other group is '
+                  'removed.'},
+         {'key': 'drop_sets', 'label': 'Remove the protein sets', 'type': 'list',
+          'default': [], 'key_default': True, 'placeholder': 'none'},
          {'key': 'match', 'label': 'Match', 'type': 'enum', 'default': 'group',
           'choices': ['group', 'member'],
           'labels': {'group': 'Whole protein group ids (as in the plots and tables)',
@@ -278,7 +357,8 @@ STEPS = [
      ]},
     # -- proteins ------------------------------------------------------------------------
     {'id': 'feature_cut', 'title': 'Feature cut', 'kind': 'data', 'code': 1,
-     'needs': ['qcmat'], 'provides': ['features'], 'skip': 'identity',
+     'needs': ['qcmat', 'psets?'], 'new_needs': ['psets'], 'provides': ['features'],
+     'skip': 'identity',
      'short': '{feature_cut_mode}',
      'desc': 'Which proteins are reported. Quantification and DE use every QC-passed '
              'protein; this filters what later steps show and test for enrichment. '
@@ -303,6 +383,11 @@ STEPS = [
           'default': [], 'key_default': True, 'placeholder': 'all',
           'help': 'A hand-picked set replaces the automatic cut (Always drop still '
                   'applies).'},
+         {'key': 'keep_sets', 'label': 'Only the protein sets', 'type': 'list', 'default': [],
+          'key_default': True, 'placeholder': 'all',
+          'help': 'Names from the Protein sets step above; applied after the cut.'},
+         {'key': 'drop_sets', 'label': 'Always drop the protein sets', 'type': 'list',
+          'default': [], 'key_default': True, 'placeholder': 'none'},
      ]},
     {'id': 'normalize', 'title': 'Normalisation', 'kind': 'data', 'code': 1,
      'needs': ['clean', 'qcmat'], 'provides': ['clean'], 'skip': 'identity',
@@ -444,6 +529,40 @@ STEPS = [
          {'key': 'rank_by', 'label': 'Rank by', 'type': 'enum', 'default': 't',
           'choices': ['t', 'signed_p'], 'when': {'analysis': 'gsea'},
           'labels': {'t': 'Moderated t', 'signed_p': 'sign(FC) × −log10 p'}},
+         {'key': 'qval_cutoff', 'label': 'Report terms with adjusted p below',
+          'type': 'float', 'default': 0.05, 'advanced': True},
+     ]},
+    {'id': 'set_enrich', 'title': 'Set enrichment', 'kind': 'data', 'code': 1,
+     'needs': ['psets', 'runs?'], 'provides': ['set_enrich'], 'skip': 'off',
+     'short': '{lists} vs {universe} ({database})',
+     'desc': 'Over-representation of GO / KEGG / Reactome terms in protein sets (no '
+             'differential abundance needed): e.g. the clean proteins of one organism, or '
+             'single- against multi-peptide groups. Optionally one list per group of runs (the '
+             'set\'s groups identified in that sample, condition, batch or source; below the '
+             'Samples step).',
+     'fields': [
+         {'key': 'lists', 'label': 'Protein sets to test', 'type': 'list', 'default': [],
+          'placeholder': 'e.g. dros.clean',
+          'help': 'Names from the Protein sets step above.'},
+         {'key': 'universe', 'label': 'Background set', 'type': 'text', 'default': '',
+          'placeholder': 'every protein group identified',
+          'help': 'A set name: terms are tested against it (it should contain the lists).'},
+         {'key': 'per', 'label': 'One list per', 'type': 'enum', 'default': 'none',
+          'choices': ['none', 'run', 'condition', 'batch', 'source'],
+          'labels': {'none': 'Set (whole data)', 'run': 'Run', 'condition': 'Condition',
+                     'batch': 'Batch', 'source': 'Source report'},
+          'help': 'The set\'s groups identified in any run of the group (below the Samples '
+                  'step; kept runs only).'},
+         {'key': 'database', 'label': 'Gene sets', 'type': 'enum', 'default': 'GO',
+          'choices': ['GO', 'KEGG', 'Reactome']},
+         {'key': 'go_organism', 'label': 'Organism', 'type': 'enum', 'default': 'auto',
+          'choices': ['auto'] + ORGANISMS,
+          'help': 'auto: from the UniProt species code of most of the list\'s groups '
+                  '(HUMAN, MOUSE, RAT, DANRE, DROME, CAEEL).'},
+         {'key': 'go_ontology', 'label': 'Ontology', 'type': 'enum', 'default': 'BP',
+          'choices': ['BP', 'CC', 'MF', 'ALL'], 'when': {'database': 'GO'}},
+         {'key': 'simplify', 'label': 'Merge redundant GO terms', 'type': 'bool',
+          'default': True, 'when': {'database': 'GO'}, 'advanced': True},
          {'key': 'qval_cutoff', 'label': 'Report terms with adjusted p below',
           'type': 'float', 'default': 0.05, 'advanced': True},
      ]},
@@ -612,11 +731,83 @@ PLOTS = [
      'desc': 'Uses the most processed matrix at its node (corrected, quantified, or the QC '
              'matrix).', 'fields': []},
     {'id': 'plot_id_overlap', 'code': 2, 'title': 'Shared identifications', 'icon': 'Ovl',
-     'needs': ['clean', 'runs', 'features?'], 'attach': ['feature_cut'],
+     'needs': ['clean', 'runs', 'features?', 'psets?'], 'new_needs': ['psets'],
+     'attach': ['feature_cut'],
      'desc': 'Heatmaps of the protein groups and precursors shared between runs and between '
-             'conditions, before and after the QC cuts (dropped runs, the feature cut).',
+             'conditions (or batches, sources, subjects), before and after the QC cuts '
+             '(dropped runs, the feature cut); optionally only the groups of some protein sets.',
      'fields': [{'key': 'id_qval', 'label': 'Identified at Q.Value and PG.Q.Value <=',
-                 'type': 'float', 'default': 0.01}]},
+                 'type': 'float', 'default': 0.01},
+                {'key': 'group_by', 'label': 'Groups of runs', 'type': 'enum',
+                 'default': 'condition', 'key_default': True,
+                 'choices': ['condition', 'batch', 'source', 'subject']},
+                {'key': 'only_sets', 'label': 'Only protein groups in the sets', 'type': 'list',
+                 'default': [], 'key_default': True, 'placeholder': 'all',
+                 'help': 'Names from a Protein sets step above (e.g. dros.clean).'},
+                {'key': 'match', 'label': 'Protein groups match', 'type': 'enum',
+                 'default': 'group', 'key_default': True, 'choices': ['group', 'accession'],
+                 'labels': {'group': 'By whole group id',
+                            'accession': 'By accession (groups sharing an accession match)'}}]},
+    {'id': 'plot_set_counts', 'title': 'Protein sets per run', 'icon': 'Set',
+     'needs': ['psets', 'runs?'], 'attach': [],
+     'desc': 'Protein groups (or peptides) identified in each run, stacked by their category '
+             'in a shared-precursor comparison (clean / mixed / degen / contaminant) or by '
+             'protein set; single-peptide groups in that run hatched. Runs in blocks by '
+             'batch, condition or source when attached below the Samples step. Uses the '
+             'Protein sets step\'s counts (before contaminant removal).',
+     'fields': [
+         {'key': 'stack', 'label': 'Stack by', 'type': 'text', 'default': '',
+          'placeholder': 'the first comparison, else the organisms',
+          'help': 'A comparison of the Protein sets step ("dros vs human"), or set names '
+                  '(a group counts in the first of them it is in; the rest are "other").'},
+         {'key': 'unit', 'label': 'Count', 'type': 'enum', 'default': 'protein_groups',
+          'choices': ['protein_groups', 'peptides'],
+          'labels': {'protein_groups': 'Protein groups',
+                     'peptides': 'Peptides (each counted with its protein group)'}},
+         {'key': 'only', 'label': 'Only protein groups in the sets', 'type': 'list',
+          'default': [], 'placeholder': 'all'},
+         {'key': 'single', 'label': 'Hatch single-peptide groups', 'type': 'bool',
+          'default': True},
+         {'key': 'group_by', 'label': 'Blocks of runs by', 'type': 'enum', 'default': 'batch',
+          'choices': ['batch', 'condition', 'source', 'none']},
+         {'key': 'kept_only', 'label': 'Kept runs only', 'type': 'bool', 'default': True},
+     ]},
+    {'id': 'plot_set_heatmap', 'title': 'Protein set quantities', 'icon': 'SHm',
+     'needs': ['psets', 'runs?'], 'attach': [],
+     'desc': 'PG.MaxLFQ of the protein groups of some sets across runs (or groups of runs: '
+             'mean over the runs identifying the group), with a wide table: per column its '
+             'log2 PG.MaxLFQ and number of precursors, and the groups\' organism, sets and '
+             'shared-precursor categories (with the partner).',
+     'fields': [
+         {'key': 'sets', 'label': 'Protein sets', 'type': 'list', 'default': [],
+          'placeholder': 'e.g. dros.clean'},
+         {'key': 'per', 'label': 'Columns', 'type': 'enum', 'default': 'run',
+          'choices': ['run', 'condition', 'batch', 'source']},
+         {'key': 'order', 'label': 'Rows ordered by', 'type': 'enum', 'default': 'abundance',
+          'choices': ['abundance', 'presence', 'name'],
+          'labels': {'abundance': 'Mean abundance', 'presence': 'Columns identified, then '
+                     'abundance', 'name': 'Name'}},
+         {'key': 'top_n', 'label': 'Rows shown (0: all)', 'type': 'int', 'default': 100},
+         {'key': 'label', 'label': 'Row labels', 'type': 'enum', 'default': 'genes',
+          'choices': ['genes', 'names', 'group']},
+         {'key': 'kept_only', 'label': 'Kept runs only', 'type': 'bool', 'default': True},
+     ]},
+    {'id': 'plot_set_summary', 'title': 'Precursors per protein group', 'icon': 'PpG',
+     'needs': ['psets', 'runs?'], 'attach': [],
+     'desc': 'Geometric mean of the precursors identified per protein group, by shared-precursor '
+             'category and group of runs; with the distribution per category.',
+     'fields': [
+         {'key': 'compare', 'label': 'Comparison', 'type': 'text', 'default': '',
+          'placeholder': 'the first', 'help': 'As in the Protein sets step, e.g. "dros vs human".'},
+         {'key': 'per', 'label': 'Rows', 'type': 'enum', 'default': 'condition',
+          'choices': ['all', 'run', 'condition', 'batch', 'source']},
+         {'key': 'kept_only', 'label': 'Kept runs only', 'type': 'bool', 'default': True},
+     ]},
+    {'id': 'plot_set_enrich', 'title': 'Set enrichment overlap', 'icon': 'SEo',
+     'needs': ['set_enrich'], 'attach': ['set_enrich'],
+     'desc': 'Significant terms of each list and the fraction of one list\'s terms found in '
+             'another\'s, with the top terms per list.',
+     'fields': [{'key': 'top_n', 'label': 'Terms per list', 'type': 'int', 'default': 10}]},
     {'id': 'plot_runs_per_protein', 'title': 'Runs per protein', 'icon': 'RpP',
      'needs': ['qcmat'], 'attach': ['feature_cut'], 'fields': []},
     {'id': 'plot_quant_qc', 'title': 'QC matrix vs quantification', 'icon': 'QvQ',
@@ -707,11 +898,12 @@ def needs(s):
 # Templates: the default workflow
 # ---------------------------------------------------------------------------
 
-_CHAIN = ['precursor_filter', 'peptide_filter', 'contaminants', 'protein_select', 'samples',
+_CHAIN = ['precursor_filter', 'peptide_filter', 'protein_sets', 'contaminants', 'protein_select',
+          'samples',
           'run_filter',
           'run_cut', 'qc_matrix', 'outlier_qc', 'feature_cut', 'normalize', 'quant',
           'de_fit', 'correct', 'enrich', 'cluster_profiles']
-_SKIPPED = {'peptide_filter', 'protein_select', 'run_cut', 'outlier_qc', 'normalize', 'cluster_profiles',
+_SKIPPED = {'peptide_filter', 'protein_sets', 'protein_select', 'run_cut', 'outlier_qc', 'normalize', 'cluster_profiles',
             'channel_norm', 'growth_rate', 'turnover_rates', 'turnover_fit'}
 _DEFAULT_PLOTS = {
     'samples': ['plot_ids'],
@@ -934,10 +1126,225 @@ def params_of(step_id, given, where=None):
             for f in s['fields']}
 
 
+# Folder names that say nothing about a report (autodiann / DIA-NN layout).
+_GENERIC_DIRS = {'final', 'interim', 'diann-result', 'diann_result', 'diann', 'report',
+                 'reports', 'result', 'results', 'out', 'output', 'input', ''}
+
+
+def source_label(path):
+    """A default label for a report: its file name without the extension
+    unless that is just "report", else the nearest folder whose name is not
+    a generic one (final, diann-result, ...)."""
+    parts = str(path).replace('\\', '/').rstrip('/').split('/')
+    stem = re.sub(r'\.(parquet|tsv|csv|txt)$', '', parts[-1], flags=re.I) if parts else ''
+    if stem and stem.lower() not in _GENERIC_DIRS and not stem.lower().startswith('report'):
+        return stem
+    for d in reversed(parts[:-1]):
+        if d.lower() not in _GENERIC_DIRS:
+            return d
+    return stem or 'report'
+
+
+def report_sources(p):
+    """[(label, path)] of the Read report step: the report first, then the
+    further reports ("path" or "label = path" lines). Labels are unique: a
+    repeated default label gets -2, -3, ...; a repeated given one is an error."""
+    given = [(p.get('report_label') or '', p.get('report') or '')]
+    for line in p.get('more_reports') or []:
+        lab, sep, path = line.partition('=')
+        if not sep or lab.strip().startswith('/'):
+            lab, path = '', line
+        given.append((lab.strip(), path.strip()))
+    out, seen = [], set()
+    for lab, path in given:
+        if lab and lab in seen:
+            raise ValueError(f'two reports are labelled {lab!r}')
+        if not lab:
+            base = lab = source_label(path)
+            i = 2
+            while lab in seen:
+                lab, i = f'{base}-{i}', i + 1
+        if '/' in lab or ':' in lab:
+            raise ValueError(f'report label {lab!r}: no "/" or ":" in a label')
+        seen.add(lab)
+        out.append((lab, path))
+    return out
+
+
+# -- protein set rules ------------------------------------------------------------------
+# "name = rule" lines of the Protein sets step. A rule is parsed into a tree:
+# ('or', a, b), ('and', a, b), ('not', a), ('atom', kind, value) or
+# ('cmp', what, op, number); stages.py evaluates it on the protein groups.
+SET_ATOMS = ('organism', 'source', 'contains', 'regex', 'ids', 'set')
+SET_FLAGS = ('contaminant', 'shared')
+SET_COUNTS = ('peptides', 'precursors', 'runs')
+_SET_TOKEN = re.compile(r"""\s*(?:(?P<p>[()&|])|(?P<cmp>(?:peptides|precursors|runs))\s*"""
+                        r"""(?P<op><=|>=|=|<|>)\s*(?P<num>\d+(?:\.\d+)?)"""
+                        r"""|(?P<atom>[a-z]+):(?:"(?P<q>[^"]*)"|(?P<v>[^\s()&|]+))"""
+                        r"""|(?P<word>[a-z]+))""")
+SET_NAME = re.compile(r'[A-Za-z0-9_.+-]{1,64}')
+
+
+def _set_tokens(text):
+    pos, out = 0, []
+    text = text.strip()
+    while pos < len(text):
+        m = _SET_TOKEN.match(text, pos)
+        if not m or m.end() == pos:
+            raise ValueError(f'cannot read {text[pos:]!r}')
+        pos = m.end()
+        if m['p']:
+            out.append(m['p'])
+        elif m['cmp']:
+            out.append(('cmp', m['cmp'], m['op'], float(m['num'])))
+        elif m['atom']:
+            if m['atom'] not in SET_ATOMS:
+                raise ValueError(f'unknown rule {m["atom"]}: (one of {", ".join(SET_ATOMS)})')
+            val = m['q'] if m['q'] is not None else m['v']
+            if not val:
+                raise ValueError(f'{m["atom"]}: needs a value')
+            if m['atom'] == 'regex':
+                try:
+                    re.compile(val)
+                except re.error as e:
+                    raise ValueError(f'regex:{val}: {e}')
+            out.append(('atom', m['atom'], val))
+        elif m['word'] in SET_FLAGS:
+            out.append(('atom', m['word'], ''))
+        elif m['word'] == 'not':
+            out.append('not')
+        else:
+            raise ValueError(f'unknown word {m["word"]!r}')
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return out
+
+
+def parse_set_rule(text):
+    """The tree of one set rule (see SET_ATOMS); ValueError if malformed."""
+    toks = _set_tokens(text)
+    if not toks:
+        raise ValueError('empty rule')
+    i = 0
+
+    def peek():
+        return toks[i] if i < len(toks) else None
+
+    def take():
+        nonlocal i
+        i += 1
+        return toks[i - 1]
+
+    def expr():
+        a = conj()
+        while peek() == '|':
+            take()
+            a = ('or', a, conj())
+        return a
+
+    def conj():
+        a = unary()
+        while peek() == '&':
+            take()
+            a = ('and', a, unary())
+        return a
+
+    def unary():
+        t = peek()
+        if t is None:
+            raise ValueError('the rule ends too early')
+        if t == 'not':
+            take()
+            return ('not', unary())
+        if t == '(':
+            take()
+            a = expr()
+            if peek() != ')':
+                raise ValueError('a bracket is not closed')
+            take()
+            return a
+        if isinstance(t, tuple):
+            return take()
+        raise ValueError(f'unexpected {t!r}')
+    tree = expr()
+    if i != len(toks):
+        raise ValueError(f'unexpected {toks[i]!r}')
+    return tree
+
+
+def set_refs(tree):
+    """Set names a rule refers to (set:name)."""
+    if tree[0] in ('or', 'and'):
+        return set_refs(tree[1]) | set_refs(tree[2])
+    if tree[0] == 'not':
+        return set_refs(tree[1])
+    return {tree[2]} if tree[0] == 'atom' and tree[1] == 'set' else set()
+
+
+def parse_sets(lines):
+    """[(name, tree)] of the Protein sets step's lines; a rule may use only
+    sets defined above it (and the automatic per-organism / per-source sets,
+    checked when the step runs)."""
+    out, seen = [], set()
+    for line in lines or []:
+        name, sep, rule = line.partition('=')
+        name = name.strip()
+        if not sep or not SET_NAME.fullmatch(name):
+            raise ValueError(f'{line!r}: write "name = rule" (name: letters, digits, _ . + -)')
+        if name in seen:
+            raise ValueError(f'set {name!r} is defined twice')
+        try:
+            tree = parse_set_rule(rule)
+        except ValueError as e:
+            raise ValueError(f'set {name}: {e}')
+        out.append((name, tree))
+        seen.add(name)
+    return out
+
+
+SHARING = ('clean', 'mixed', 'degen', 'contaminant')
+
+
+def parse_compare(lines):
+    """[(query, reference, prefix)] of the Protein sets step's comparisons;
+    prefix names their sets (prefix.clean, ...)."""
+    pairs = []
+    for line in lines or []:
+        m = re.fullmatch(r'\s*(\S+)\s+vs\s+(\S+)\s*', line)
+        if not m or not SET_NAME.fullmatch(m[1]) or not SET_NAME.fullmatch(m[2]):
+            raise ValueError(f'{line!r}: write "set vs set"')
+        if m[1] == m[2]:
+            raise ValueError(f'{line!r}: compare two different sets')
+        if (m[1], m[2]) in pairs:
+            raise ValueError(f'{line!r} is listed twice')
+        pairs.append((m[1], m[2]))
+    n = {}
+    for q, _ in pairs:
+        n[q] = n.get(q, 0) + 1
+    return [(q, r, q if n[q] == 1 else f'{q}.vs.{r}') for q, r in pairs]
+
+
 def _check_params(step_id, p, where):
     """Checks across the parameters of one (not skipped) node."""
     if step_id == 'read' and not p['report']:
         raise ValueError(f'{where}.report: choose the DIA-NN report')
+    if step_id == 'protein_sets':
+        try:
+            parse_sets(p['sets'])
+        except ValueError as e:
+            raise ValueError(f'{where}.sets: {e}')
+        try:
+            parse_compare(p['compare'])
+        except ValueError as e:
+            raise ValueError(f'{where}.compare: {e}')
+    if step_id == 'read':
+        try:
+            srcs = report_sources(p)
+        except ValueError as e:
+            raise ValueError(f'{where}.more_reports: {e}')
+        paths = [x for _, x in srcs]
+        if len(set(paths)) < len(paths):
+            raise ValueError(f'{where}.more_reports: a report is listed twice')
     if step_id == 'channel_norm' and not p['normalize_channel']:
         raise ValueError(f'{where}.normalize_channel: give the spike-in channel, or skip '
                          'this step')
@@ -1105,13 +1512,19 @@ def node_key(n, provider_keys):
     s = step(n['step'])
     files = {f['key']: _file_stamp(n['params'][f['key']])
              for f in s['fields'] if f['type'] == 'path' and n['params'].get(f['key'])}
+    if s['id'] == 'read' and n['params'].get('more_reports'):
+        files['more_reports'] = [_file_stamp(x) for _, x in report_sources(n['params'])[1:]]
     # Fields added to an existing step leave the key alone at their default, so
     # adding them doesn't make every earlier node of that step stale.
     params = {k: v for k, v in n['params'].items()
               if not any(f['key'] == k and f.get('key_default') and v == f['default']
                          for f in s['fields'])}
+    # An optional input added to an existing step leaves the key alone while
+    # nothing provides it (so earlier nodes of that step don't turn stale).
+    reads = {a: k for a, k in provider_keys.items()
+             if not (k is None and a in s.get('new_needs', ()))}
     blob = json.dumps({'step': s['id'], 'code': s['code'], 'params': params,
-                       'files': files, 'reads': provider_keys}, sort_keys=True, default=str)
+                       'files': files, 'reads': reads}, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 

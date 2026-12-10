@@ -217,8 +217,9 @@ class StatusGcTest(unittest.TestCase):
         st = self.state()
         self.assertEqual(st['n1']['state'], 'current')
         self.assertEqual(st['n2']['state'], 'current')
-        self.assertEqual(st['n4']['state'], 'missing')
-        self.assertEqual(st['n3']['state'], 'skipped')
+        self.assertEqual(st['n5']['state'], 'missing')    # contaminants
+        self.assertEqual(st['n3']['state'], 'skipped')    # peptide filter
+        self.assertEqual(st['n4']['state'], 'skipped')    # protein sets
         self.cfg['nodes']['n2']['params'] = {'qval': 0.01}
         o.write_json(os.path.join(self.out, o.CONFIG_FILE), self.cfg)
         st = self.state()

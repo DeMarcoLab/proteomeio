@@ -16,7 +16,12 @@ from proteomeio import options as o, stages
 from proteomeio.tests import fake_r
 
 
-def synthetic_report(path, n_runs=12, n_prot=240, seed=0):
+def synthetic_report(path, n_runs=12, n_prot=240, seed=0, prefix='P', pep='PEP', shared_peps=0,
+                     species=None, rt_shift=None):
+    """prefix / pep: protein and precursor id prefixes (contaminants stay
+    Cont_P...); the first shared_peps proteins keep the PEP precursor ids;
+    species: a UniProt species code for the entry names (PROT_SPECIES);
+    rt_shift(p, k): minutes added to protein p's precursor k's RT."""
     rng = np.random.default_rng(seed)
     rows = []
     conds = ['ctrl', 'trt', 'trt2']
@@ -29,18 +34,22 @@ def synthetic_report(path, n_runs=12, n_prot=240, seed=0):
             lvl = base[p] + (effect[p] if conds[r % 3] == 'trt' else 0) + rng.normal(0, 0.2)
             if rng.random() < 0.08 + (0.6 if lvl + depth < 13 else 0):
                 continue
-            prot = f'P{p:05d}' if p >= 5 else f'Cont_P{p:05d}'
+            prot = f'{prefix}{p:05d}' if p >= 5 else f'Cont_P{p:05d}'
+            pp = 'PEP' if p < shared_peps else pep
             for k in range(3):
                 q = np.exp(lvl + depth + rng.normal(0, 0.3))
                 rows.append({
-                    'Run': run, 'Channel': '', 'Precursor.Id': f'PEP{p}_{k}2',
-                    'Protein.Group': prot, 'Protein.Names': prot, 'Genes': f'G{p}',
+                    'Run': run, 'Channel': '', 'Precursor.Id': f'{pp}{p}_{k}2',
+                    'Protein.Group': prot,
+                    'Protein.Names': f'{prot}_{species}' if species else prot, 'Genes': f'G{p}',
                     'Proteotypic': 1, 'Stripped.Sequence': f'PEP{p}{k}',
                     'Modified.Sequence': f'PEP{p}{k}', 'Precursor.Charge': 2,
                     'Precursor.Normalised': q, 'Precursor.Quantity': q,
                     'Q.Value': 0.001, 'Lib.Q.Value': 0.001, 'Lib.PG.Q.Value': 0.001,
                     'PG.Q.Value': 0.001, 'PG.MaxLFQ': np.exp(lvl + depth),
-                    'Precursor.Mz': 500 + p + k / 10, 'RT.Start': p / 10, 'RT.Stop': p / 10 + 0.1})
+                    'Precursor.Mz': 500 + p + k / 10,
+                    'RT.Start': p / 10 + (rt_shift(p, k) if rt_shift else 0),
+                    'RT.Stop': p / 10 + 0.1 + (rt_shift(p, k) if rt_shift else 0)})
     pd.DataFrame(rows).to_parquet(path, index=False)
     return sorted({r['Run'] for r in rows})
 
@@ -584,3 +593,247 @@ class ContrastTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MultiReportTest(_ReportFixture, unittest.TestCase):
+    """Two searches of the same runs (merge) and two sets of runs (distinct)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        os.makedirs(os.path.join(cls.out, 'human', 'final'))
+        cls.report2 = os.path.join(cls.out, 'human', 'final', 'report.parquet')
+        # Human groups 0-99 co-elute with the dros ones (same m/z and RT), 100-149
+        # with their first precursor only, 150 on not at all.
+        synthetic_report(cls.report2, seed=1, prefix='Q', pep='QEP', shared_peps=10,
+                         species='HUMAN',
+                         rt_shift=lambda p, k: 0 if p < 100 or (p < 150 and k == 0) else 5)
+        cls.report_d = os.path.join(cls.out, 'dros', 'report.parquet')
+        os.makedirs(os.path.dirname(cls.report_d))
+        synthetic_report(cls.report_d, species='DROME')
+
+    def multi_config(self, combine, samples):
+        cfg = self.config(None)
+        for n in cfg['nodes'].values():
+            if n['step'] == 'read':
+                n['params'].update(report_label='dros', more_reports=[self.report2],
+                                   combine=combine)
+            if n['step'] == 'samples':
+                n['params'] = {'samples': samples}
+            if n['step'] in ('normalize', 'outlier_qc', 'cluster_profiles', 'run_cut'):
+                n['skip'] = True
+        return cfg
+
+    def node(self, out, step):
+        return next(r for r in o.status(out)['nodes'] if r['step'] == step)
+
+    def test_sources(self):
+        p = {'report': '/a/dros/final/report.parquet', 'report_label': '',
+             'more_reports': ['/b/human/diann-result/final/report.parquet',
+                              'mine = /c/x.parquet', '/d/human/final/report.parquet']}
+        self.assertEqual([lab for lab, _ in o.report_sources(p)],
+                         ['dros', 'human', 'mine', 'human-2'])
+        p['more_reports'] = ['x = /b/r.parquet', 'x = /c/r.parquet']
+        with self.assertRaises(ValueError):
+            o.report_sources(p)
+
+    def test_merge(self):
+        out = os.path.join(self.out, 'merge')
+        os.makedirs(out)
+        samples = [{'run': r, 'include': True, 'condition': r.split('_')[1]} for r in self.runs]
+        st = stages.run(out, config=self.multi_config('merge', samples))
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        comb = self.node(out, 'read')['record']['summary']['combined']
+        self.assertEqual(comb['sources'], ['dros', 'human'])
+        self.assertEqual(comb['runs_in_every_source'], len(self.runs))
+        self.assertEqual(comb['shared_protein_groups'], 5)       # the Cont_ groups
+        self.assertEqual(comb['shared_precursor_ids'], 30)   # PEP0-9, in both searches
+        clean = pd.read_parquet(os.path.join(out, self.node(out, 'precursor_filter')['dir'],
+                                             'clean.parquet'))
+        self.assertEqual(set(clean['Source']), {'dros', 'human'})
+        self.assertIn('dros:Cont_P00000', set(clean['Protein.Group']))
+        self.assertIn('human:Cont_P00000', set(clean['Protein.Group']))
+        sh = clean[clean['Shared.Sources'] != '']
+        self.assertEqual(set(sh['Shared.Sources']), {'dros,human'})
+        self.assertTrue(sh['Precursor.Id'].str.match(r'^(dros|human):PEP').all())
+        # Ids found by one search only keep their name; shared ones are renamed
+        # in every run (also where only one search found them).
+        one = ~clean['Precursor.Original'].str.match(r'^PEP\d_')
+        self.assertTrue((clean.loc[one, 'Precursor.Id'] == clean.loc[one, 'Precursor.Original']).all())
+        self.assertFalse((clean.loc[~one, 'Precursor.Id'] == clean.loc[~one, 'Precursor.Original']).any())
+        # Both organisms' proteins are quantified, as separate groups.
+        q = pd.read_parquet(os.path.join(out, self.node(out, 'quant')['dir'], 'quant.parquet'))
+        self.assertTrue(any(c.startswith('P0') for c in q.columns))
+        self.assertTrue(any(c.startswith('Q0') for c in q.columns))
+        de = self.node(out, 'de_fit')['record']['summary']['comparisons']
+        self.assertGreater(de['trt_vs_ctrl'], 10)
+
+    def test_distinct(self):
+        out = os.path.join(self.out, 'distinct')
+        os.makedirs(out)
+        samples = [{'run': f'{src}/{r}', 'include': True, 'batch': src,
+                    'condition': r.split('_')[1]}
+                   for src in ('dros', 'human') for r in self.runs]
+        st = stages.run(out, config=self.multi_config('distinct', samples))
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        read = self.node(out, 'read')
+        self.assertEqual(read['record']['summary']['n_runs'], 2 * len(self.runs))
+        runs = pd.read_csv(os.path.join(out, read['dir'], 'runs.csv'))
+        self.assertEqual(dict(zip(runs['Run'], runs['Source']))[f'human/{self.runs[0]}'], 'human')
+        self.assertNotIn('Shared.Sources', pd.read_parquet(os.path.join(
+            out, self.node(out, 'precursor_filter')['dir'], 'clean.parquet')).columns)
+
+    def test_sets(self):
+        out = os.path.join(self.out, 'sets')
+        os.makedirs(out)
+        samples = [{'run': r, 'include': True, 'condition': r.split('_')[1]} for r in self.runs]
+        cfg = self.multi_config('merge', samples)
+        for n in cfg['nodes'].values():
+            if n['step'] == 'read':
+                n['params']['report'] = self.report_d
+                n['params']['report_label'] = ''
+            if n['step'] == 'protein_sets':
+                n['skip'] = False
+                n['params'] = {'sets': ['big = set:HUMAN & ids:Q00005,Q00006 | contains:p0001',
+                                        'clean_dros = set:DROME & not contaminant',
+                                        'unshared = not shared & peptides>=3',
+                                        'only_dros = set:DROME.clean & peptides>=2'],
+                               'compare': ['DROME vs HUMAN']}
+            if n['step'] == 'protein_select':
+                n['skip'] = False
+                n['params'] = {'keep_sets': ['HUMAN']}
+        sid = next(k for k, n in cfg['nodes'].items() if n['step'] == 'samples')
+        cfg['nodes']['p90'] = {'step': 'plot_set_counts', 'parent': sid,
+                               'params': {'group_by': 'condition'}}
+        cfg['nodes']['p91'] = {'step': 'plot_set_counts', 'parent': sid,
+                               'params': {'stack': 'only_dros big', 'unit': 'peptides'}}
+        cfg['order'] = list(cfg['order']) + ['p90', 'p91']
+        st = stages.run(out, config=cfg)
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        ps = self.node(out, 'protein_sets')
+        sm = ps['record']['summary']
+        # Automatic sets: organisms (entry-name suffixes) and sources.
+        self.assertEqual(sm['sets']['DROME'], sm['sets']['dros'])
+        self.assertEqual(sm['sets']['HUMAN'], sm['sets']['human'])
+        t = pd.read_csv(os.path.join(out, ps['dir'], 'protein_sets.csv'), keep_default_na=False)
+        t = t.set_index('Protein.Group')
+        sets = lambda g: t.loc[g, 'sets'].split(';')
+        self.assertEqual(t.loc['Q00005', 'organism'], 'HUMAN')
+        self.assertEqual(str(t.loc['dros:Cont_P00000', 'contaminant']), 'True')
+        self.assertIn('big', sets('Q00005'))
+        self.assertIn('big', sets('P00010'))          # contains:p0001
+        self.assertNotIn('big', sets('Q00007'))
+        self.assertNotIn('clean_dros', sets('dros:Cont_P00000'))
+        self.assertIn('clean_dros', sets('P00100'))
+        self.assertEqual(str(t.loc['Q00009', 'shared']), 'True')   # PEP ids, p < 10
+        self.assertIn('unshared', sets('Q00100'))
+        self.assertEqual(int(t.loc['Q00100', 'n_peptides']), 3)
+        # Only the human groups are quantified.
+        q = pd.read_parquet(os.path.join(out, self.node(out, 'quant')['dir'], 'quant.parquet'))
+        cols = [c for c in q.columns if c != 'RunID']
+        self.assertTrue(cols and all(c.startswith('Q0') for c in cols), cols[:5])
+        with self.assertRaises(ValueError):
+            o.parse_sets(['a = organism:X &'])
+        # Shared precursors: dros groups vs the human ones.
+        cat = t['DROME vs HUMAN']
+        self.assertEqual(cat['P00050'], 'degen')
+        self.assertEqual(cat['P00120'], 'mixed')
+        self.assertEqual(cat['P00200'], 'clean')
+        self.assertEqual(cat['dros:Cont_P00001'], 'contaminant')
+        self.assertEqual(t.loc['P00120', 'DROME vs HUMAN partner'], 'Q00120')
+        self.assertEqual(str(t.loc['P00120', 'DROME vs HUMAN matched']), '1')
+        self.assertEqual(cat['Q00050'], '')                    # not in the query set
+        self.assertIn('only_dros', sets('P00200'))
+        self.assertNotIn('only_dros', sets('P00050'))
+        comp = sm['comparisons']['DROME vs HUMAN']
+        self.assertEqual(comp['clean'], len(t[cat == 'clean']))
+        # Per-run counts.
+        plots = {r['id']: r for r in o.status(out)['nodes'] if r['id'] in ('p90', 'p91')}
+        c = pd.read_csv(os.path.join(out, plots['p90']['dir'], 'set_counts.csv'))
+        self.assertEqual(set(c['category']), {'clean', 'mixed', 'degen', 'contaminant'})
+        self.assertEqual(set(c['block']), {'ctrl', 'trt', 'trt2'})
+        self.assertTrue(os.path.exists(os.path.join(out, plots['p90']['dir'], 'set_counts.png')))
+        c = pd.read_csv(os.path.join(out, plots['p91']['dir'], 'set_counts.csv'))
+        self.assertEqual(set(c['category']), {'only_dros', 'big', 'other'})
+        self.assertTrue(os.path.exists(os.path.join(out, plots['p91']['dir'], 'set_counts.png')))
+
+    def test_match_by_precursor(self):
+        q = pd.DataFrame({'Run': ['a', 'a', 'b'], 'Precursor.Id': ['x', 'y', 'x']})
+        r = pd.DataFrame({'Run': ['a', 'b'], 'Precursor.Id': ['x', 'y']}, index=[10, 11])
+        qi, ri = stages._match_pairs(q, r, {'match': 'precursor', 'within': 'run'})
+        self.assertEqual(list(zip(qi, ri)), [(0, 10)])
+        qi, ri = stages._match_pairs(q, r, {'match': 'precursor', 'within': 'all'})
+        self.assertEqual(sorted(zip(qi, ri)), [(0, 10), (1, 11), (2, 10)])
+
+    def test_set_analyses(self):
+        """Set enrichment, set heatmap / summary and shared identifications by set."""
+        out = os.path.join(self.out, 'phase4')
+        os.makedirs(out)
+        samples = [{'run': r, 'include': True, 'condition': r.split('_')[1]} for r in self.runs]
+        cfg = self.multi_config('merge', samples)
+        for n in cfg['nodes'].values():
+            if n['step'] == 'read':
+                n['params']['report'] = self.report_d
+                n['params']['report_label'] = ''
+            if n['step'] == 'protein_sets':
+                n['skip'] = False
+                n['params'] = {'compare': ['DROME vs HUMAN']}
+        sid = next(k for k, n in cfg['nodes'].items() if n['step'] == 'samples')
+        add = {
+            'n90': {'step': 'set_enrich', 'parent': sid,
+                    'params': {'lists': ['DROME.clean', 'DROME.degen'], 'universe': 'DROME',
+                               'per': 'condition'}},
+            'p90': {'step': 'plot_set_enrich', 'parent': 'n90', 'params': {}},
+            'p91': {'step': 'plot_set_heatmap', 'parent': sid,
+                    'params': {'sets': ['DROME.mixed'], 'per': 'condition', 'top_n': 20}},
+            'p92': {'step': 'plot_set_summary', 'parent': sid, 'params': {}},
+            'p93': {'step': 'plot_id_overlap', 'parent': sid,
+                    'params': {'only_sets': ['DROME.clean', 'HUMAN'], 'match': 'accession',
+                               'group_by': 'condition'}},
+        }
+        cfg['nodes'].update(add)
+        cfg['order'] = list(cfg['order']) + list(add)
+        calls = []
+
+        def fake_enrich(ctx, mode, df, prefix, universe=None, p=None):
+            calls.append((prefix, len(df), len(universe), p['go_organism']))
+            genes = sorted(df['gene'])[:3]
+            return pd.DataFrame({'ID': [f'GO:{g}' for g in genes] + ['GO:common'],
+                                 'Description': genes + ['common'],
+                                 'p.adjust': [0.01] * (len(genes) + 1)}), pd.DataFrame()
+        with mock.patch.object(stages, '_run_enrich_r', fake_enrich):
+            st = stages.run(out, config=cfg)
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        status = {r['id']: r for r in o.status(out)['nodes']}
+        # One list per set and condition, organism from the entry names.
+        lists = status['n90']['record']['summary']['lists']
+        self.assertEqual(sorted(lists), sorted(f'{s} {c}' for s in ('DROME.clean', 'DROME.degen')
+                                               for c in ('ctrl', 'trt', 'trt2')))
+        self.assertTrue(all(c[3] == 'dmelanogaster' for c in calls))
+        self.assertTrue(all(v['proteins'] > 0 for v in lists.values()))
+        ov = pd.read_csv(os.path.join(out, status['p90']['dir'], 'term_overlap.csv'), index_col=0)
+        self.assertEqual(ov.shape, (6, 6))
+        self.assertTrue((np.diag(ov.to_numpy()) == 1).all())
+        # Wide table of the mixed groups.
+        w = pd.read_csv(os.path.join(out, status['p91']['dir'], 'set_quantities.csv'),
+                        index_col=0, keep_default_na=False)
+        self.assertTrue(len(w) and set(w['DROME vs HUMAN']) == {'mixed'})
+        self.assertIn('log2 MaxLFQ trt', w.columns)
+        self.assertIn('precursors ctrl', w.columns)
+        self.assertTrue(os.path.exists(os.path.join(out, status['p91']['dir'], 'set_heatmap.png')))
+        s = pd.read_csv(os.path.join(out, status['p92']['dir'], 'precursors_per_group.csv'))
+        g = s[(s['group'] == 'ctrl') & (s['category'] == 'clean')]['geomean_precursors'].iat[0]
+        self.assertAlmostEqual(g, 3.0, delta=0.3)
+        # Shared identifications between conditions, of the two sets only.
+        titles = [x['title'] for x in status['p93']['record']['manifest']['plots']]
+        self.assertIn('Shared identifications between conditions', titles)
+        c = pd.read_csv(os.path.join(out, status['p93']['dir'], 'overlap_conditions.csv'))
+        pg = c[(c['level'] == 'protein_groups') & (c['stage'] == 'before')
+               & (c['row'] == c['column'])]
+        ps = next(r for r in status.values() if r['step'] == 'protein_sets')['record']['summary']
+        self.assertLessEqual(pg['n_column'].max(),
+                             ps['comparisons']['DROME vs HUMAN']['clean'] + ps['sets']['HUMAN'])
