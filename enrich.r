@@ -8,7 +8,8 @@
 #
 # mode       : ora | gsea
 # input_csv  : ora: columns gene,direction (up/down); gsea: columns gene,score
-# out_prefix : ora writes <out_prefix>_up.csv and _down.csv; gsea <out_prefix>_gsea.csv
+# out_prefix : ora writes <out_prefix>_up.csv and _down.csv; gsea <out_prefix>_gsea.csv;
+#              both <out_prefix>_map.csv (gene, mapped, symbol: each input identifier)
 # universe   : csv with column gene (ORA background), or "" for none
 # simplify   : 1 to merge redundant GO terms (clusterProfiler::simplify)
 #
@@ -106,6 +107,21 @@ in_df <- read.csv(input_csv, stringsAsFactors = FALSE)
 in_df$mapped <- map_ids(in_df$gene)
 cat(sprintf("mapped %d / %d identifiers to %s\n", sum(!is.na(in_df$mapped)), nrow(in_df), to_type))
 check_known(in_df$mapped, "input", if (mode == "gsea") 0.3 else 0.05)
+# The input identifiers with their gene symbols (as the result tables'
+# geneID / core_enrichment name them), for drawing terms with their proteins.
+sym <- if (to_type == "SYMBOL") in_df$mapped else {
+    ok <- !is.na(in_df$mapped)
+    out <- rep(NA_character_, nrow(in_df))
+    if (any(ok)) {
+        m <- tryCatch(suppressMessages(AnnotationDbi::select(orgdb, keys = unique(in_df$mapped[ok]),
+                                                             columns = "SYMBOL", keytype = "ENTREZID")),
+                      error = function(e) NULL)
+        if (!is.null(m)) out[ok] <- m$SYMBOL[match(in_df$mapped[ok], m$ENTREZID)]
+    }
+    out
+}
+write.csv(data.frame(gene = in_df$gene, mapped = in_df$mapped, symbol = sym),
+          paste0(out_prefix, "_map.csv"), row.names = FALSE)
 
 if (mode == "ora") {
     universe <- NULL

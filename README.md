@@ -135,7 +135,9 @@ that read it, and independent ones still run.
 | `quant` | clean, qcmat | limpa `dpcQuant`, or PG.MaxLFQ + KNN / iterative imputation (sensitivity checks) |
 | `de_fit` | qcmat, quant | limpa `dpcDE` (limma for imputed matrices): pairwise / reference / vs-mean / custom contrasts, subject blocking, sample covariates, `treat`, p-adjust method, minimum observations |
 | `correct` | quant (de) | regress batch / missingness / covariates out (coefficients from the DE fit, or its own regression), SEs propagated |
-| `enrich` | de | ORA or GSEA on GO / KEGG / Reactome (clusterProfiler), or g:Profiler ORA |
+| `enrich` | de | ORA or GSEA on GO / KEGG / Reactome (clusterProfiler), or g:Profiler ORA; `genemap_<comparison>.tsv` maps the proteins to the gene symbols the term tables name them by, with their fold changes |
+| `annotate` | de | Localization & complexes. Compartments: GO cellular component from the OrgDb (`annotate.r`, all or experimental evidence), rolled up to 17 main compartments, with Fisher tests of each up / down list against the measured proteins. Complexes: Complex Portal (downloaded once per species into `~/.cache/proteomeio/complexportal/`, refreshed after 90 days, or a local file), each complex's subunits with their fold changes and Fisher tests for more subunits up / down than expected |
+| `string_network` *(not in the default workflow)* | de | STRING web API (string-db.org): the up / down proteins of each comparison (at most `max_proteins`) mapped to STRING and their interactions at a minimum score (functional or physical network). Sends accessions to string-db.org; needs internet on the node |
 | `set_enrich` | psets | ORA of protein sets (optionally per run / condition / batch / source) against a background set |
 | `cluster_profiles` | de, quant | k-means / hierarchical clusters of condition-mean profiles |
 | `rna_load` | quant, qcmat | RNA table (counts / TPM / log): samples table with conditions and matched protein runs; protein groups mapped to genes (report `Genes`) |
@@ -148,7 +150,8 @@ Plot steps (`plot_ids`, `plot_quantities`, `plot_pg_counts`, `plot_pg_hist`,
 `plot_rank_abundance`, `plot_sample_corr`, `plot_runs_per_protein`, `plot_id_overlap`,
 `plot_quant_qc`, `plot_pca`, `plot_mds`, `plot_volcano`, `plot_pval_hist`,
 `plot_ma`, `plot_se_trend`, `plot_de_overlap`, `plot_de_heatmap`,
-`plot_enrich_dot`, `plot_rna_de_overlap`, `plot_rna_go_overlap`) draw from the node they hang off: a PCA under the
+`plot_enrich_dot`, `plot_compartments`, `plot_complexes`, `plot_string`,
+`plot_rna_de_overlap`, `plot_rna_go_overlap`) draw from the node they hang off: a PCA under the
 quantification shows the uncorrected matrix, under the correction the
 corrected one.
 

@@ -1446,3 +1446,201 @@ def plot_cluster_profiles(z, clusters, conditions):
         _tidy(ax)
     fig.tight_layout()
     return fig
+
+
+# ---------------------------------------------------------------------------
+# Localization, complexes, STRING
+# ---------------------------------------------------------------------------
+
+def _empty_fig(note, size=(6, 2.2)):
+    fig, ax = plt.subplots(figsize=size)
+    ax.axis('off')
+    ax.text(0.5, 0.5, note, ha='center', va='center', fontsize=10, color='0.35', wrap=True)
+    return fig
+
+
+def _stars(p):
+    return '**' if p < 0.01 else '*' if p < 0.05 else ''
+
+
+def plot_compartments(tables, directions=None):
+    """Per comparison (one panel each): log2 enrichment of each compartment
+    among the up (blue) and down (orange) proteins; *tables*: {key: the
+    annotate step's compartments_<key>.tsv}."""
+    if not tables:
+        return _empty_fig('No comparisons with compartments')
+    directions = directions or {}
+    comps = list(dict.fromkeys(c for t in tables.values() for c in t['compartment']))
+    comps = [c for c in comps if any(((t['compartment'] == c) & (t['in_measured'] > 0)).any()
+                                     for t in tables.values())]
+    n = len(tables)
+    fig, axes = plt.subplots(1, n, figsize=(3.6 * n + 1.6, 0.34 * len(comps) + 1.6),
+                             sharey=True, squeeze=False)
+    colours = {'up': '#2f6fd0', 'down': '#d97a1f'}
+    y = np.arange(len(comps))
+    for ax, (key, t) in zip(axes[0], tables.items()):
+        lim = 1.0
+        for k, side in enumerate(('up', 'down')):
+            s = t[t['list'] == side].set_index('compartment').reindex(comps)
+            v = s['log2_enrichment'].astype(float).replace(-np.inf, np.nan)
+            floor = -3.0
+            vals = v.fillna(0).clip(lower=floor).to_numpy()
+            off = -0.2 if side == 'up' else 0.2
+            ax.barh(y + off, vals, height=0.38, color=colours[side],
+                    label=f'{side} ({int(np.nan_to_num(s["list_size"].max()))})')
+            lim = max(lim, np.nanmax(np.abs(vals)) if len(vals) else 1)
+            for i, (val, row) in enumerate(zip(vals, s.itertuples())):
+                if not np.isfinite(getattr(row, 'in_list', np.nan)):
+                    continue
+                pm, pf = getattr(row, 'adj_p_more', 1), getattr(row, 'adj_p_fewer', 1)
+                star = _stars(min(pm if np.isfinite(pm) else 1, pf if np.isfinite(pf) else 1))
+                txt = f'{int(row.in_list)}{star}'
+                ax.text(val + (0.05 if val >= 0 else -0.05), i + off, txt, va='center',
+                        ha='left' if val >= 0 else 'right', fontsize=7, color='0.2')
+        ax.axvline(0, color='0.3', lw=0.8)
+        ax.set_xlim(-lim * 1.25, lim * 1.25)
+        ax.set_yticks(y)
+        ax.set_yticklabels(comps, fontsize=8)
+        d = directions.get(key) or {}
+        ax.set_title(f'{key}' + (f'\nup: {d["up"]}' if d.get('up') else ''), fontsize=8)
+        ax.set_xlabel('log2 enrichment vs measured', fontsize=8)
+        ax.tick_params(axis='x', labelsize=7)
+        ax.legend(fontsize=7, loc='lower right', frameon=False)
+        ax.grid(axis='x', alpha=0.3)
+    axes[0][0].invert_yaxis()   # shared: once for all panels
+    fig.tight_layout()
+    return fig
+
+
+def plot_complexes(complexes, members, top_n=25, note='', title=''):
+    """The top complexes (rows) of one comparison, a dot per subunit coloured
+    by log2 fold change (hollow grey: not measured; ringed: in the up / down
+    list). *complexes*: complexes_<key>.tsv (in its order); *members*:
+    complex_members_<key>.tsv."""
+    if complexes is None or complexes.empty or members is None or members.empty:
+        return _empty_fig(note or 'No complexes with enough measured subunits')
+    top = complexes.head(top_n)
+    max_dots = 40
+    fig_h = 0.32 * len(top) + 1.4
+    fig, ax = plt.subplots(figsize=(11, fig_h))
+    fcs = members.loc[members['measured'].astype(str).str.lower() == 'true', 'log2FC'].astype(float)
+    vmax = float(np.nanpercentile(np.abs(fcs), 98)) if len(fcs.dropna()) else 1.0
+    vmax = max(vmax, 0.5)
+    norm = plt.Normalize(-vmax, vmax)
+    cmap = plt.get_cmap('RdBu_r')
+    xs, ys, cs, ids, labs, ring = [], [], [], [], [], []
+    for i, row in enumerate(top.itertuples()):
+        m = members[members['complex'] == row.complex].copy()
+        m['is_m'] = m['measured'].astype(str).str.lower() == 'true'
+        m = m.sort_values(['is_m', 'log2FC'], ascending=[False, False])
+        shown = m.head(max_dots)
+        for j, s in enumerate(shown.itertuples()):
+            if s.is_m:
+                xs.append(j); ys.append(i); cs.append(float(s.log2FC))
+                ids.append(str(m.loc[s.Index, 'Protein.Group']))
+                labs.append(f'{s.gene} ({row.name})')
+                ring.append(s.list in ('up', 'down'))
+            else:
+                ax.scatter([j], [i], s=34, facecolors='none', edgecolors='0.7', linewidths=0.8)
+        if len(m) > max_dots:
+            ax.text(max_dots - 0.3, i, f'+{len(m) - max_dots}', va='center', fontsize=7,
+                    color='0.4')
+        name = str(row.name)
+        name = name if len(name) <= 48 else name[:47] + '…'
+        ax.text(-1, i, name, ha='right', va='center', fontsize=8)
+        adj = np.nanmin([getattr(row, 'adj_p_up', np.nan), getattr(row, 'adj_p_down', np.nan)])
+        ax.text(max_dots + 2.2, i, f'{int(row.measured)}/{int(row.subunits)}  '
+                                 f'↑{int(row.up)} ↓{int(row.down)} {_stars(adj) if np.isfinite(adj) else ""}',
+                va='center', fontsize=7, color='0.25')
+    if xs:
+        sc_ = ax.scatter(xs, ys, c=cs, cmap=cmap, norm=norm, s=40,
+                         edgecolors=['black' if r else 'none' for r in ring], linewidths=0.9)
+        tag_points(sc_, 'protein', ids, labs)
+        cb = fig.colorbar(sc_, ax=ax, fraction=0.025, pad=0.12)
+        cb.set_label('log2 FC', fontsize=8)
+        cb.ax.tick_params(labelsize=7)
+    ax.set_xlim(-0.8, max_dots + 8)
+    ax.set_ylim(len(top) - 0.5, -0.5)
+    ax.axis('off')
+    if title:
+        ax.set_title(title, fontsize=9, loc='left')
+    fig.subplots_adjust(left=0.3, right=0.95, top=1 - 0.5 / fig_h, bottom=0.15 / fig_h)
+    return fig
+
+
+def _force_layout(n, edges, weights=None, iters=300, seed=0):
+    """Fruchterman-Reingold positions (n x 2) for n nodes and edges [(i, j)]
+    with weights in (0, 1], plus a weak pull to the centre (keeps separate
+    components on the canvas)."""
+    rng = np.random.default_rng(seed)
+    pos = rng.uniform(-1, 1, (n, 2))
+    if n <= 1:
+        return np.zeros((n, 2))
+    k = np.sqrt(4.0 / n)
+    e = np.asarray(edges, dtype=int).reshape(-1, 2)
+    w = np.ones(len(e)) if weights is None else np.asarray(weights, dtype=float)
+    t = 0.2
+    for _ in range(iters):
+        delta = pos[:, None, :] - pos[None, :, :]
+        dist = np.sqrt((delta ** 2).sum(-1)) + 1e-9
+        disp = (delta * (k * k / dist ** 2)[..., None]).sum(1)
+        if len(e):
+            d = pos[e[:, 0]] - pos[e[:, 1]]
+            dl = np.sqrt((d ** 2).sum(-1)) + 1e-9
+            f = (d * (dl / k * w)[:, None])
+            np.add.at(disp, e[:, 0], -f)
+            np.add.at(disp, e[:, 1], f)
+        disp -= pos * 0.05 * k * n ** 0.5
+        ln = np.sqrt((disp ** 2).sum(-1)) + 1e-9
+        pos += disp / ln[:, None] * np.minimum(ln, t)[:, None]
+        t = max(t * 0.985, 0.002)
+    return pos
+
+
+def plot_string_network(nodes, edges, label_max=80, note='', title=''):
+    """The proteins of one comparison that have STRING interactions: colour
+    log2 fold change, size the number of interactions, line width the score."""
+    if nodes is None or nodes.empty:
+        return _empty_fig(note or 'No proteins')
+    if edges is None or edges.empty:
+        return _empty_fig(f'No interactions among the {len(nodes)} proteins at this score')
+    from matplotlib.collections import LineCollection
+    linked = [g for g in nodes['Protein.Group'] if g in set(edges['group_a']) | set(edges['group_b'])]
+    nd = nodes.set_index('Protein.Group').loc[linked]
+    idx = {g: i for i, g in enumerate(linked)}
+    score = (pd.to_numeric(edges['score'], errors='coerce') if 'score' in edges
+             else pd.Series(0.7, index=edges.index)).fillna(0.7)
+    pairs, sc_w = [], []
+    for a, b, w in zip(edges['group_a'], edges['group_b'], score):
+        if a in idx and b in idx:
+            pairs.append((idx[a], idx[b]))
+            sc_w.append(w)
+    sc_w = np.asarray(sc_w, dtype=float)
+    pos = _force_layout(len(linked), pairs, sc_w)
+    side = 8 if len(linked) < 120 else 11
+    fig, ax = plt.subplots(figsize=(side + 1.5, side))
+    segs = [[pos[a], pos[b]] for a, b in pairs]
+    ax.add_collection(LineCollection(segs, colors='0.55', alpha=0.35,
+                                     linewidths=0.4 + 2.0 * np.clip(sc_w - 0.4, 0, 0.6)))
+    fc = nd['log2FC'].astype(float).to_numpy()
+    vmax = max(float(np.nanpercentile(np.abs(fc), 98)) if len(fc) else 1.0, 0.5)
+    deg = nd['degree'].astype(float).to_numpy()
+    sc_ = ax.scatter(pos[:, 0], pos[:, 1], c=fc, cmap='RdBu_r', vmin=-vmax, vmax=vmax,
+                     s=18 + 14 * np.sqrt(deg), edgecolors='0.25', linewidths=0.4, zorder=3)
+    tag_points(sc_, 'protein', linked, list(nd['name'].astype(str)))
+    order = np.lexsort((nd['P.value'].astype(float).to_numpy(), -deg))[:label_max]
+    for i in order:
+        ax.text(pos[i, 0], pos[i, 1] + 0.025, str(nd['name'].iloc[i]), fontsize=6,
+                ha='center', va='bottom', zorder=4, color='0.15')
+    cb = fig.colorbar(sc_, ax=ax, fraction=0.03, pad=0.02)
+    cb.set_label('log2 FC', fontsize=8)
+    lone = len(nodes) - len(linked)
+    unknown = int((nodes['string_id'].fillna('') == '').sum()) if 'string_id' in nodes else 0
+    ax.set_title(title, fontsize=9, loc='left')
+    ax.text(0.0, -0.02, f'{len(linked)} proteins with interactions, {len(pairs)} interactions; '
+                        f'{lone} without (not shown), of which {unknown} not in STRING.',
+            transform=ax.transAxes, fontsize=7, color='0.35', va='top')
+    ax.set_aspect('equal')
+    ax.axis('off')
+    ax.margins(0.05)
+    return fig

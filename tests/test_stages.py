@@ -76,8 +76,8 @@ class _ReportFixture:
                 n['params'] = {'samples': samples}
             if n['step'] == 'run_filter':
                 n['params'] = {'min_proteins_per_run': 50}
-            if n['step'] == 'enrich':
-                n['skip'] = True  # R (clusterProfiler)
+            if n['step'] in ('enrich', 'annotate'):
+                n['skip'] = True  # R (clusterProfiler, OrgDb), Complex Portal download
             if n['step'] in ('run_cut', 'normalize', 'outlier_qc', 'peptide_filter',
                              'cluster_profiles'):
                 n['skip'] = False
@@ -369,9 +369,180 @@ class EnrichDotTest(_ReportFixture, unittest.TestCase):
         self.assertEqual(t['file'], 'enrich_trt_vs_ctrl_up.tsv')
         self.assertIn('up: trt_vs_ctrl, higher in trt than in ctrl', t['title'])
 
+    def test_genemap(self):
+        def fake(ctx, mode, df, prefix, universe=None, p=None):
+            # enrich.r's map of the input identifiers to symbols.
+            pd.DataFrame({'gene': df['gene'], 'mapped': [f'S{g[1:]}' for g in df['gene']],
+                          'symbol': [f'S{g[1:]}' for g in df['gene']]}).to_csv(
+                os.path.join(ctx.subdir('work'), f'{prefix}_map.csv'), index=False)
+            t = pd.DataFrame({'ID': ['T1'], 'Description': 'term', 'p.adjust': 0.01,
+                              'geneID': '/'.join(f'S{g[1:]}' for g in df['gene'][:3])})
+            return t, pd.DataFrame()
+        self._run('gm', fake)
+        enr = next(r for r in o.status(os.path.join(self.out, 'gm'))['nodes']
+                   if r['step'] == 'enrich')
+        d = os.path.join(self.out, 'gm', enr['dir'])
+        g = pd.read_csv(os.path.join(d, 'genemap_trt_vs_ctrl.tsv'), sep='\t')
+        self.assertTrue(set(g['list']) <= {'up', 'down'})
+        self.assertEqual(g['symbol'].iloc[0], f'S{g["Protein.Group"].iloc[0][1:]}')
+        self.assertTrue(((g['list'] == 'up') == (g['log2FC'] > 0)).all())
+
     def test_no_terms_anywhere(self):
         st = self._run('none', lambda *a, **k: (pd.DataFrame(), pd.DataFrame()))
         self.assertIn(st['state'], ('done', 'current'), st)
+
+
+def _fake_annotate(ctx, ids, organism, experimental=False):
+    """Symbols G<n>; P00005-P00059 in the nucleus, the rest in the cytosol."""
+    rows = []
+    for i in ids:
+        a = i.split(';')[0]
+        n = int(a[1:]) if a[1:].isdigit() else None
+        rows.append({'id': i, 'symbol': f'G{n}' if n is not None else '',
+                     'compartments': '' if n is None else 'Nucleus' if n < 60 else 'Cytosol'})
+    return pd.DataFrame(rows)
+
+
+COMPLEX_TAB = (
+    '#Complex ac\tRecommended name\tIdentifiers (and stoichiometry) of molecules in complex\t'
+    'Expanded participant list\n'
+    'CPX-1\tUp complex\tx\tP00005(1)|P00006(2)|P00007(1)|P00008(1)|[P00009,P00010](1)|'
+    'P00011-PRO_0000001(1)|CHEBI:15422(1)\n'
+    'CPX-2\tFlat complex\tx\tP00100(1)|P00101(1)|P00102(1)|Q99999(1)\n'
+    'CPX-3\tBarely measured\tx\tP00120(1)|Q99998(1)\n')
+
+
+class AnnotateTest(_ReportFixture, unittest.TestCase):
+
+    def _cfg(self, name):
+        out = os.path.join(self.out, name)
+        os.makedirs(out)
+        cfg = self.config(out)
+        return out, cfg, o._Ids(cfg['nodes'])
+
+    def test_compartments_and_complexes(self):
+        out, cfg, ids = self._cfg('annot')
+        cpx = os.path.join(out, '7227.tsv')
+        with open(cpx, 'w') as f:
+            f.write(COMPLEX_TAB)
+        node = next(k for k, n in cfg['nodes'].items() if n['step'] == 'annotate')
+        cfg['nodes'][node].update(skip=False, params={'complex_file': cpx, 'fc_min': 0.5,
+                                                      'pval_thresh': 0.05})
+        with mock.patch.object(stages, '_run_annotate_r', _fake_annotate), \
+                mock.patch.object(stages, '_fetch_complex_portal',
+                                  side_effect=AssertionError('no download with a file')):
+            st = stages.run(out, config=cfg)
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        status = {r['id']: r for r in o.status(out)['nodes']}
+        rec = status[node]['record']
+        self.assertEqual(rec['summary']['complexes_known'], 3)
+        d = os.path.join(out, status[node]['dir'])
+        ct = pd.read_csv(os.path.join(d, 'compartments_trt_vs_ctrl.tsv'), sep='\t')
+        nuc = ct[(ct['compartment'] == 'Nucleus') & (ct['list'] == 'up')].iloc[0]
+        # The planted effect is on P00005-P00029: all nuclear here.
+        self.assertGreater(nuc['in_list'], 10)
+        self.assertGreater(nuc['in_list'] / nuc['list_size'], 0.6)  # a few false positives
+        self.assertLess(nuc['adj_p_more'], 0.05)
+        cx = pd.read_csv(os.path.join(d, 'complexes_trt_vs_ctrl.tsv'), sep='\t')
+        self.assertEqual(list(cx['complex']), ['CPX-1', 'CPX-2'])   # CPX-3: 1 measured
+        c1 = cx.iloc[0]
+        self.assertEqual(c1['subunits'], 6)   # the [A,B] set is one subunit; CHEBI left out
+        self.assertGreaterEqual(c1["up"], 3)
+        self.assertLess(c1["p_up"], 0.05)
+        m = pd.read_csv(os.path.join(d, 'complex_members_trt_vs_ctrl.tsv'), sep='\t',
+                        keep_default_na=False)
+        c2 = m[m['complex'] == 'CPX-2']
+        self.assertEqual(c2.loc[c2['accessions'] == 'Q99999', 'measured'].tolist(), [False])
+        self.assertEqual(c2.loc[c2['accessions'] == 'P00100', 'gene'].tolist(), ['G100'])
+        tabs = {t['file']: t for t in rec['manifest']['tables']}
+        self.assertEqual(tabs['complex_members_trt_vs_ctrl.tsv']['item'],
+                         {'kind': 'protein', 'column': 'Protein.Group'})
+        # Default plots of the step.
+        plots = [r for r in status.values() if r['step'] in ('plot_compartments', 'plot_complexes')]
+        self.assertEqual(len(plots), 2)
+        files = {p['file'] for r in plots for p in r['record']['manifest']['plots']}
+        self.assertIn('compartments.png', files)
+        self.assertIn('complexes_trt_vs_ctrl.png', files)
+        cxp = next(p for r in plots for p in r['record']['manifest']['plots']
+                   if p['file'] == 'complexes_trt_vs_ctrl.png')
+        self.assertIn('hits', cxp)   # subunit dots select proteins
+
+    def test_complexes_unavailable_keeps_compartments(self):
+        out, cfg, ids = self._cfg('annot_nocpx')
+        node = next(k for k, n in cfg['nodes'].items() if n['step'] == 'annotate')
+        cfg['nodes'][node]['skip'] = False
+        with mock.patch.object(stages, '_run_annotate_r', _fake_annotate), \
+                mock.patch.object(stages, '_fetch_complex_portal',
+                                  side_effect=RuntimeError('offline')):
+            st = stages.run(out, config=cfg)
+        self.assertEqual(st['nodes'][node]['state'], 'done')
+        status = {r['id']: r for r in o.status(out)['nodes']}
+        self.assertIn('offline', status[node]['record']['summary']['note'])
+
+    def test_read_complexes(self):
+        p = os.path.join(self.out, 'cpx.tsv')
+        with open(p, 'w') as f:
+            f.write(COMPLEX_TAB)
+        c = stages._read_complexes(p)
+        self.assertEqual(c[0][2], [['P00005'], ['P00006'], ['P00007'], ['P00008'],
+                                   ['P00009', 'P00010'], ['P00011']])
+
+
+class StringTest(_ReportFixture, unittest.TestCase):
+
+    def test_string_network(self):
+        out = os.path.join(self.out, 'string')
+        os.makedirs(out)
+        cfg = self.config(out)
+        ids = o._Ids(cfg['nodes'])
+        de = next(k for k, n in cfg['nodes'].items() if n['step'] == 'enrich')
+        node = o._add(cfg, ids, 'string_network', de, {'fc_min': 0.5, 'pval_thresh': 0.05,
+                                                       'go_organism': 'dmelanogaster'}, False)
+        plot = o._add(cfg, ids, 'plot_string', node, {}, False)
+        calls = []
+
+        def fake_api(method, data, fmt='tsv'):
+            calls.append((method, dict(data)))
+            if method == 'version':
+                return [{'string_version': '12.0'}]
+            if method == 'get_string_ids':
+                q = data['identifiers'].split('\r')
+                return pd.DataFrame({'queryItem': q, 'stringId': [f'7227.S{x[1:]}' for x in q],
+                                     'preferredName': [f'g{x[1:]}' for x in q]}).iloc[1:]
+            sids = data['identifiers'].split('\r')
+            pairs = [(sids[i], sids[i + 1]) for i in range(0, len(sids) - 1, 2)]
+            return pd.DataFrame({'stringId_A': [a for a, _ in pairs], 'stringId_B': [b for _, b in pairs],
+                                 'preferredName_A': 'a', 'preferredName_B': 'b',
+                                 'score': '0.9', 'escore': '0.5'})
+        with mock.patch.object(stages, '_string_api', fake_api):
+            st = stages.run(out, config=cfg)
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        self.assertTrue(all(c[1].get('species') == 7227 for c in calls if c[0] != 'version'))
+        net = [c for c in calls if c[0] == 'network']
+        self.assertTrue(net and all(c[1]['required_score'] == 700 for c in net))
+        status = {r['id']: r for r in o.status(out)['nodes']}
+        rec = status[node]['record']
+        self.assertEqual(rec['summary']['string_version'], '12.0')
+        s = rec['summary']['comparisons']['trt_vs_ctrl']
+        self.assertEqual(s['in_string'], s['proteins'] - 1)   # the first query unknown
+        self.assertGreater(s['edges'], 3)
+        d = os.path.join(out, status[node]['dir'])
+        nodes = pd.read_csv(os.path.join(d, 'string_trt_vs_ctrl_nodes.tsv'), sep='\t',
+                            keep_default_na=False)
+        self.assertEqual((nodes['string_id'] == '').sum(), 1)
+        self.assertTrue(set(nodes['list']) <= {'up', 'down'})
+        e = pd.read_csv(os.path.join(d, 'string_trt_vs_ctrl_edges.tsv'), sep='\t')
+        self.assertTrue(set(e['group_a']) | set(e['group_b']) <= set(nodes['Protein.Group']))
+        p = status[plot]['record']['manifest']['plots']
+        self.assertIn('string_trt_vs_ctrl.png', {x['file'] for x in p})
+        self.assertTrue(all('hits' in x for x in p if x['file'].startswith('string_')))
+
+    def test_not_in_default_workflow(self):
+        steps = {n['step'] for n in o.template()['nodes'].values()}
+        self.assertNotIn('string_network', steps)
+        self.assertIn('annotate', steps)
 
 
 class RnaTest(_ReportFixture, unittest.TestCase):

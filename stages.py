@@ -59,6 +59,7 @@ try:
         plot_sample_corr, plot_pval_hist, plot_ma, plot_se_trend, plot_de_overlap,
         plot_de_heatmap, plot_enrich_dot, plot_norm_compare, plot_outliers,
         plot_cluster_profiles, plot_cell_sizes, plot_id_overlap, OVERLAP_LABEL_MAX,
+        plot_compartments, plot_complexes, plot_string_network,
         _segments as plotting_segments,
     )
     from .impute_plots import (plot_truth_vs_imputed, plot_runs_per_protein,
@@ -94,6 +95,7 @@ except ImportError:
         plot_sample_corr, plot_pval_hist, plot_ma, plot_se_trend, plot_de_overlap,
         plot_de_heatmap, plot_enrich_dot, plot_norm_compare, plot_outliers,
         plot_cluster_profiles, plot_cell_sizes, plot_id_overlap, OVERLAP_LABEL_MAX,
+        plot_compartments, plot_complexes, plot_string_network,
         _segments as plotting_segments,
     )
     from proteomeio.impute_plots import (  # type: ignore[no-redef]
@@ -2125,6 +2127,37 @@ def _gsea_info(d, p):
             'core_enrichment: the leading-edge proteins that drive the score.')
 
 
+def _genemap(ctx, key, ldf, prefix, up=(), down=()):
+    """genemap_<key>.tsv: the proteins enrich.r mapped, with the gene symbol
+    the result tables name them by and their fold change, for drawing terms
+    with their proteins (enrich.r's <prefix>_map.csv; nothing without it)."""
+    f = os.path.join(ctx.dir, 'work', f'{prefix}_map.csv')
+    if not os.path.exists(f) or os.path.getsize(f) < 4:
+        return
+    m = pd.read_csv(f, dtype=str).dropna(subset=['symbol'])
+    m = m[m['gene'].isin(ldf.index)].drop_duplicates('gene')
+    if m.empty:
+        return
+    t = ldf.loc[m['gene']]
+    side = pd.Series('', index=t.index)
+    side[side.index.isin(up)] = 'up'
+    side[side.index.isin(down)] = 'down'
+    out = pd.DataFrame({'Protein.Group': m['gene'].values, 'symbol': m['symbol'].values,
+                        'log2FC': (t['Coef.cond'] / np.log(2)).values,
+                        'P.value': t['P.value.cond'].values,
+                        'adj.P.Val': t['adj.P.Val.cond'].values if 'adj.P.Val.cond' in t
+                        else np.nan,
+                        'list': side.values})
+    ctx.table(out, f'genemap_{key}.tsv', f'Proteins and gene symbols: {key}', index=False,
+              caption='The proteins of the enrichment with the gene symbol the term tables '
+                      'list them by.',
+              info='symbol: the gene symbol the term tables name the protein by. log2FC, '
+                   'P.value, adj.P.Val: from the differential-abundance table. list: the '
+                   'over-representation list the protein is in (up / down; blank: neither, '
+                   'or GSEA).',
+              item=('protein', 'Protein.Group'))
+
+
 def step_enrich(ctx):
     p = ctx.params
     universe = list(_qcmat(ctx).columns)
@@ -2145,6 +2178,7 @@ def step_enrich(ctx):
                 res = _run_enrich_r(ctx, 'gsea',
                                     pd.DataFrame({'gene': ldf.index, 'score': score.values}),
                                     f'gsea_{key}')
+                _genemap(ctx, key, ldf, f'gsea_{key}')
                 if not res.empty:
                     ctx.table(res, f'gsea_{key}.tsv', f'GSEA {p["database"]}: {key}', index=False,
                               caption=f'NES > 0: the set is enriched among proteins {d["up"]}; '
@@ -2170,6 +2204,7 @@ def step_enrich(ctx):
                 genes = pd.DataFrame({'gene': list(up) + list(down),
                                       'direction': ['up'] * len(up) + ['down'] * len(down)})
                 eu, ed = _run_enrich_r(ctx, 'ora', genes, f'ora_{key}', universe=universe)
+                _genemap(ctx, key, ldf, f'ora_{key}', up, down)
         except Exception as exc:
             print(f'  {key} failed: {exc}')
             out[key] = 'failed'
@@ -3803,6 +3838,505 @@ def plot_step_rna_go_overlap(ctx):
                    'rna_terms': int(summary['rna'].sum())}
 
 
+# ---------------------------------------------------------------------------
+# Localization, complexes, STRING
+# ---------------------------------------------------------------------------
+
+# Main compartments: GO cellular component terms; a protein is in one when it
+# is annotated with the term or a term below it.
+COMPARTMENTS = [
+    ('GO:0005634', 'Nucleus'), ('GO:0005730', 'Nucleolus'), ('GO:0005694', 'Chromosome'),
+    ('GO:0005829', 'Cytosol'), ('GO:0005856', 'Cytoskeleton'), ('GO:0005840', 'Ribosome'),
+    ('GO:0005739', 'Mitochondrion'), ('GO:0005783', 'Endoplasmic reticulum'),
+    ('GO:0005794', 'Golgi apparatus'), ('GO:0031410', 'Cytoplasmic vesicle'),
+    ('GO:0005768', 'Endosome'), ('GO:0000323', 'Lysosome / vacuole'),
+    ('GO:0005777', 'Peroxisome'), ('GO:0005811', 'Lipid droplet'),
+    ('GO:0005886', 'Plasma membrane'), ('GO:0042995', 'Cell projection'),
+    ('GO:0005576', 'Extracellular'),
+]
+_UNIPROT_ACC = re.compile(r'^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$')
+
+
+def _accessions(group):
+    """The UniProt accessions of a protein group (source prefix, sp|..| and
+    isoform suffix removed), in order."""
+    out = []
+    for tok in str(group).split(';'):
+        tok = strip_source(tok.strip())
+        if '|' in tok:
+            parts = tok.split('|')
+            tok = parts[1] if len(parts) > 1 else parts[0]
+        tok = re.sub(r'-\d+$', '', tok)
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _de_lists(ctx, p):
+    """{comparison: DE table with log2FC and list ('up' / 'down' / '')} for
+    the kept proteins, the lists cut as in the Enrichment step."""
+    kept = _kept_proteins(ctx, list(_qcmat(ctx).columns))
+    out = {}
+    for key, ldf in _dea_tables(ctx, kept).items():
+        if 'Coef.cond' not in ldf.columns:
+            continue
+        t = pd.DataFrame(index=ldf.index)
+        t['log2FC'] = ldf['Coef.cond'] / np.log(2)
+        t['P.value'] = ldf['P.value.cond']
+        t['adj.P.Val'] = ldf['adj.P.Val.cond'] if 'adj.P.Val.cond' in ldf else np.nan
+        sig = t['P.value'] < p['pval_thresh']
+        t['list'] = np.where(sig & (t['log2FC'] > p['fc_min']), 'up',
+                             np.where(sig & (t['log2FC'] < -p['fc_min']), 'down', ''))
+        out[key] = t
+    return out
+
+
+def _fisher_greater(a, b, c, d, alternative='greater'):
+    """One-sided Fisher exact p for the 2x2 table [[a, b], [c, d]]."""
+    from scipy.stats import fisher_exact
+    return float(fisher_exact([[a, b], [c, d]], alternative=alternative)[1])
+
+
+def _bh_adjust(p):
+    p = np.asarray(p, dtype=float)
+    out = np.full_like(p, np.nan)
+    ok = np.isfinite(p)
+    if ok.any():
+        pv = p[ok]
+        o = np.argsort(pv)
+        r = pv[o] * len(pv) / np.arange(1, len(pv) + 1)
+        r = np.minimum(np.minimum.accumulate(r[::-1])[::-1], 1)
+        res = np.empty_like(pv)
+        res[o] = r
+        out[ok] = res
+    return out
+
+
+def _run_annotate_r(ctx, ids, organism, experimental=False):
+    """DataFrame id, symbol, compartments (";"-joined names) from annotate.r."""
+    import subprocess
+    work = ctx.subdir('work')
+    inp, comp, out = (os.path.join(work, f) for f in ('ids.csv', 'compartments.csv', 'annot.csv'))
+    pd.DataFrame({'id': list(ids)}).to_csv(inp, index=False)
+    pd.DataFrame(COMPARTMENTS, columns=['go', 'name']).to_csv(comp, index=False)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'annotate.r')
+    r = subprocess.run([ctx.rscript, script, inp, comp, _ORGDB_MAP.get(organism, 'org.Hs.eg.db'),
+                        out, '1' if experimental else '0'], capture_output=True, text=True)
+    print(r.stdout)
+    if r.returncode != 0:
+        print(r.stderr)
+        err = r.stderr[r.stderr.rfind('Error'):] if 'Error' in r.stderr else r.stderr
+        err = ' '.join(err.replace('Execution halted', '').split())
+        raise RuntimeError(f'annotate.r failed (exit {r.returncode}): {err[-400:]}')
+    return pd.read_csv(out, dtype=str, keep_default_na=False)
+
+
+def _cache_dir(*parts):
+    base = os.environ.get('PROTEOMEIO_CACHE') or os.path.join(
+        os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'proteomeio')
+    d = os.path.join(base, *parts)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+COMPLEX_PORTAL = 'https://ftp.ebi.ac.uk/pub/databases/intact/complex/current/complextab/{taxid}.tsv'
+COMPLEX_MAX_AGE = 90 * 86400
+
+
+def _fetch_complex_portal(taxid):
+    """Path of the Complex Portal table of a species: the cached copy, fetched
+    again when older than COMPLEX_MAX_AGE (the old copy is kept if that fails)."""
+    import urllib.request
+    path = os.path.join(_cache_dir('complexportal'), f'{taxid}.tsv')
+    fresh = os.path.exists(path) and time.time() - os.path.getmtime(path) < COMPLEX_MAX_AGE
+    if not fresh:
+        tmp = path + '.part'
+        try:
+            req = urllib.request.Request(COMPLEX_PORTAL.format(taxid=taxid),
+                                         headers={'User-Agent': 'proteomeio'})
+            with urllib.request.urlopen(req, timeout=120) as r, open(tmp, 'wb') as f:
+                shutil.copyfileobj(r, f)
+            with open(tmp, encoding='utf-8') as f:
+                if not f.readline().startswith('#Complex ac'):
+                    raise ValueError('not a Complex Portal table')
+            os.replace(tmp, path)
+        except (OSError, ValueError) as exc:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            if not os.path.exists(path):
+                raise RuntimeError(f'could not download Complex Portal ({exc}); set a '
+                                   'Complex Portal file instead') from exc
+            print(f'  Complex Portal not refreshed ({exc}); using the cached copy')
+    return path
+
+
+def _read_complexes(path):
+    """[(complex id, name, [subunit: [accessions]])] from a Complex Portal
+    table: the expanded participant list (subcomplexes resolved), a
+    "[A,B]" set being one subunit (any of its proteins); small molecules and
+    RNAs left out."""
+    t = pd.read_csv(path, sep='\t', dtype=str, keep_default_na=False)
+    col = ('Expanded participant list' if 'Expanded participant list' in t
+           else 'Identifiers (and stoichiometry) of molecules in complex')
+    out = []
+    for _, r in t.iterrows():
+        subs = []
+        for tok in str(r[col]).split('|'):
+            tok = re.sub(r'\(\d+\)$', '', tok.strip())
+            accs = []
+            for a in tok.strip('[]').split(','):
+                a = re.sub(r'-(PRO_\d+|\d+)$', '', a.strip())
+                if _UNIPROT_ACC.match(a) and a not in accs:
+                    accs.append(a)
+            if accs and accs not in subs:
+                subs.append(accs)
+        if subs:
+            out.append((r['#Complex ac'], r['Recommended name'], subs))
+    return out
+
+
+def step_annotate(ctx):
+    p = ctx.params
+    lists = _de_lists(ctx, p)
+    measured = sorted({g for t in lists.values() for g in t.index})
+    if not measured:
+        ctx.summary = {'comparisons': {}, 'note': 'no DE comparisons'}
+        return
+    complexes, cnote = [], ''
+    if p['complexes']:
+        try:
+            path = p['complex_file'] or _fetch_complex_portal(opt.TAXIDS[p['go_organism']])
+            complexes = _read_complexes(path)
+            print(f'  {len(complexes)} complexes in {os.path.basename(path)}')
+        except Exception as exc:
+            cnote = f'complexes skipped: {exc}'
+            print(f'  {cnote}')
+    # Gene symbols and compartments: the measured groups and every complex subunit.
+    sub_accs = sorted({a for _, _, subs in complexes for s in subs for a in s})
+    groups_ids = [';'.join(_accessions(g)) or str(g) for g in measured]
+    ann = _run_annotate_r(ctx, groups_ids + sub_accs, p['go_organism'],
+                          p['evidence'] == 'experimental')
+    ann = ann.drop_duplicates('id').set_index('id')
+    dia_genes = _protein_genes(ctx)
+    sym_of = {}
+    for g, i in zip(measured, groups_ids):
+        s = ann['symbol'].get(i, '') if i in ann.index else ''
+        sym_of[g] = s or str(dia_genes.get(g, '')).split(';')[0]
+    acc_sym = {a: ann['symbol'].get(a, '') for a in sub_accs if a in ann.index}
+    comps = {g: [c for c in (ann['compartments'].get(i, '') if i in ann.index else '').split(';') if c]
+             for g, i in zip(measured, groups_ids)}
+    pc = pd.DataFrame({'Protein.Group': measured, 'gene': [sym_of[g] for g in measured],
+                       'compartments': [';'.join(comps[g]) for g in measured]})
+    ctx.table(pc, 'protein_compartments.tsv', 'Compartments of the measured proteins',
+              index=False, item=('protein', 'Protein.Group'),
+              caption='GO cellular component, rolled up to main compartments.',
+              info='compartments: the main compartments (GO cellular component terms) the '
+                   'protein is annotated to, directly or through a more specific term; '
+                   'blank: none of them, or the protein did not map to a gene of the '
+                   f'organism\'s OrgDb. Evidence: {p["evidence"]}.')
+    names = [n for _, n in COMPARTMENTS]
+    summ = {}
+    acc_group = {}
+    for g in measured:
+        for a in _accessions(g):
+            acc_group.setdefault(a, g)
+    for key, t in lists.items():
+        res = {}
+        # Compartments: each list against the measured proteins with any compartment.
+        annotated = [g for g in t.index if comps.get(g)]
+        rows = []
+        for side in ('up', 'down'):
+            lst = [g for g in annotated if t.at[g, 'list'] == side]
+            for c in names:
+                inc = [g for g in annotated if c in comps[g]]
+                a = sum(1 for g in lst if c in comps[g])
+                n, K, N = len(lst), len(inc), len(annotated)
+                fold = (a / n) / (K / N) if n and K else np.nan
+                pv = _fisher_greater(a, n - a, K - a, N - K - n + a) if n and K else np.nan
+                pf = (_fisher_greater(a, n - a, K - a, N - K - n + a, 'less')
+                      if n and K else np.nan)
+                rows.append({'compartment': c, 'list': side, 'in_list': a, 'list_size': n,
+                             'in_measured': K, 'measured': N,
+                             'log2_enrichment': np.log2(fold) if fold and np.isfinite(fold) and fold > 0
+                             else (-np.inf if fold == 0 else np.nan),
+                             'p_more': pv, 'p_fewer': pf,
+                             'genes': ';'.join(sorted(sym_of[g] or g for g in lst
+                                                      if c in comps[g]))})
+        ct = pd.DataFrame(rows)
+        for side in ('up', 'down'):
+            m = ct['list'] == side
+            ct.loc[m, 'adj_p_more'] = _bh_adjust(ct.loc[m, 'p_more'])
+            ct.loc[m, 'adj_p_fewer'] = _bh_adjust(ct.loc[m, 'p_fewer'])
+        d = _directions(ctx).get(key) or _direction(key)
+        ctx.table(ct, f'compartments_{key}.tsv', f'Compartments: {key}', index=False,
+                  caption=f'up: proteins {d["up"]}; down: proteins {d["down"]}.',
+                  info='One row per compartment and list. in_list / list_size: proteins of '
+                       'the list in the compartment / in the list (proteins with any '
+                       'compartment only). in_measured / measured: the same among all measured '
+                       'proteins. log2_enrichment: log2 of the first fraction over the '
+                       'second. p_more / p_fewer: one-sided Fisher tests for more / fewer than '
+                       'expected; adj_: Benjamini-Hochberg within the list.')
+        res['compartments_up'] = int(((ct['list'] == 'up') & (ct['adj_p_more'] < 0.05)).sum())
+        res['compartments_down'] = int(((ct['list'] == 'down') & (ct['adj_p_more'] < 0.05)).sum())
+        # Complexes.
+        if complexes:
+            crow, mrow = [], []
+            nl = {s: int((t['list'] == s).sum()) for s in ('up', 'down')}
+            N = len(t)
+            for cid, cname, subs in complexes:
+                sg = []
+                for accs in subs:
+                    g = next((acc_group[a] for a in accs if acc_group.get(a) in t.index), None)
+                    sg.append(g)
+                meas = [g for g in sg if g is not None]
+                if len(set(meas)) < p['min_measured']:
+                    continue
+                um = list(dict.fromkeys(meas))
+                cnt = {s: sum(1 for g in um if t.at[g, 'list'] == s) for s in ('up', 'down')}
+                pv = {s: (_fisher_greater(cnt[s], len(um) - cnt[s], nl[s] - cnt[s],
+                                          N - len(um) - nl[s] + cnt[s]) if nl[s] else np.nan)
+                      for s in ('up', 'down')}
+                fc = t.loc[um, 'log2FC']
+                crow.append({'complex': cid, 'name': cname, 'subunits': len(subs),
+                             'measured': len(um), 'up': cnt['up'], 'down': cnt['down'],
+                             'mean_log2FC': float(fc.mean()), 'median_log2FC': float(fc.median()),
+                             'p_up': pv['up'], 'p_down': pv['down']})
+                for i, (accs, g) in enumerate(zip(subs, sg)):
+                    mrow.append({'complex': cid, 'name': cname, 'subunit': i + 1,
+                                 'accessions': ';'.join(accs),
+                                 'gene': (sym_of.get(g) if g else '') or next(
+                                     (acc_sym[a] for a in accs if acc_sym.get(a)), accs[0]),
+                                 'Protein.Group': g or '', 'measured': g is not None,
+                                 'log2FC': t.at[g, 'log2FC'] if g else np.nan,
+                                 'P.value': t.at[g, 'P.value'] if g else np.nan,
+                                 'list': t.at[g, 'list'] if g else ''})
+            if crow:
+                cx = pd.DataFrame(crow)
+                cx['adj_p_up'] = _bh_adjust(cx['p_up'])
+                cx['adj_p_down'] = _bh_adjust(cx['p_down'])
+                cx['best_adj_p'] = cx[['adj_p_up', 'adj_p_down']].min(axis=1)
+                cx = cx.sort_values(['best_adj_p', 'mean_log2FC'],
+                                    key=lambda v: v if v.name == 'best_adj_p' else -v.abs())
+                ctx.table(cx, f'complexes_{key}.tsv', f'Complexes: {key}', index=False,
+                          caption=f'Complexes with at least {p["min_measured"]} subunits '
+                                  f'measured; up: proteins {d["up"]}.',
+                          info='complex, name: Complex Portal. subunits: in the complex; '
+                               'measured: subunits measured here (a subunit given as a set '
+                               'of alternatives counts once). up / down: measured subunits in '
+                               'the up / down lists. mean_ / median_log2FC: over the measured '
+                               'subunits. p_up / p_down: one-sided Fisher tests for more '
+                               'subunits in the list than expected from the list\'s size; '
+                               'adj_: Benjamini-Hochberg across complexes.')
+                ctx.table(pd.DataFrame(mrow), f'complex_members_{key}.tsv',
+                          f'Complex subunits: {key}', index=False,
+                          item=('protein', 'Protein.Group'),
+                          info='One row per subunit of each complex listed: its UniProt '
+                               'accessions (several: alternatives), gene, the protein group '
+                               'measuring it (blank: not measured) and its fold change.')
+                res['complexes'] = int(len(cx))
+                res['complexes_changed'] = int((cx['best_adj_p'] < 0.05).sum())
+        summ[key] = res
+        print(f'  {key}: {res}')
+    shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
+    ctx.summary = {'comparisons': summ, 'proteins': len(measured),
+                   'with_compartment': int(sum(1 for g in measured if comps[g])),
+                   'complexes_known': len(complexes), 'evidence': p['evidence']}
+    if cnote:
+        ctx.summary['note'] = cnote
+
+
+STRING_API = 'https://string-db.org/api'
+
+
+def _string_api(method, data, fmt='tsv'):
+    """POST to the STRING API; rows as a DataFrame (json: the parsed value)."""
+    import io
+    import urllib.parse
+    import urllib.request
+    body = urllib.parse.urlencode(dict(data, caller_identity='proteomeio')).encode()
+    err = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(f'{STRING_API}/{fmt}/{method}', data=body,
+                                         headers={'User-Agent': 'proteomeio'})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                text = r.read().decode('utf-8')
+            time.sleep(1)  # STRING asks for a second between calls
+            if fmt == 'json':
+                return json.loads(text)
+            return pd.read_csv(io.StringIO(text), sep='\t', dtype=str) if text.strip() else pd.DataFrame()
+        except OSError as exc:
+            err = exc
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f'STRING ({STRING_API}) could not be reached: {err}')
+
+
+def step_string_network(ctx):
+    p = ctx.params
+    taxid = opt.TAXIDS[p['go_organism']]
+    lists = _de_lists(ctx, p)
+    dia_genes = _protein_genes(ctx)
+    chosen = {}
+    for key, t in lists.items():
+        sel = t[t['list'] != ''].sort_values('P.value').head(p['max_proteins'])
+        if len(sel):
+            chosen[key] = sel
+    if not chosen:
+        ctx.summary = {'comparisons': {}, 'note': 'no proteins pass the cutoffs'}
+        return
+    groups = sorted({g for t in chosen.values() for g in t.index})
+    query = {g: (_accessions(g) or [str(g)])[0] for g in groups}
+    ids = pd.concat([_string_api('get_string_ids', {
+        'identifiers': '\r'.join(chunk), 'species': taxid, 'limit': 1, 'echo_query': 1})
+        for chunk in (list(query.values())[i:i + 500] for i in range(0, len(query), 500))],
+        ignore_index=True)
+    sid = {}
+    if not ids.empty:
+        ids = ids.drop_duplicates('queryItem').set_index('queryItem')
+        for g, q in query.items():
+            if q in ids.index:
+                sid[g] = (ids.at[q, 'stringId'], ids.at[q, 'preferredName'])
+    try:
+        version = _string_api('version', {}, fmt='json')[0].get('string_version', '')
+    except Exception:
+        version = ''
+    summ = {}
+    for key, t in chosen.items():
+        mapped = [g for g in t.index if g in sid]
+        edges = pd.DataFrame()
+        if len(mapped) >= 2:
+            edges = _string_api('network', {
+                'identifiers': '\r'.join(sid[g][0] for g in mapped), 'species': taxid,
+                'required_score': p['required_score'], 'network_type': p['network_type']})
+        group_of = {sid[g][0]: g for g in mapped}
+        if not edges.empty:
+            edges = edges[edges['stringId_A'].isin(group_of) & edges['stringId_B'].isin(group_of)]
+            edges = edges.drop_duplicates(['stringId_A', 'stringId_B'])
+        deg = pd.Series(0, index=mapped)
+        for col in ('stringId_A', 'stringId_B'):
+            if not edges.empty:
+                deg = deg.add(edges[col].map(group_of).value_counts(), fill_value=0)
+        nodes = pd.DataFrame({
+            'Protein.Group': list(t.index),
+            'name': [sid[g][1] if g in sid else str(dia_genes.get(g, '')).split(';')[0] or g
+                     for g in t.index],
+            'string_id': [sid[g][0] if g in sid else '' for g in t.index],
+            'log2FC': t['log2FC'].values, 'P.value': t['P.value'].values,
+            'adj.P.Val': t['adj.P.Val'].values, 'list': t['list'].values,
+            'degree': [int(deg.get(g, 0)) for g in t.index]})
+        d = _directions(ctx).get(key) or _direction(key)
+        ctx.table(nodes, f'string_{key}_nodes.tsv', f'STRING proteins: {key}', index=False,
+                  item=('protein', 'Protein.Group'),
+                  caption=f'The up / down proteins (up: {d["up"]}), at most '
+                          f'{p["max_proteins"]}, the most significant first.',
+                  info='name: STRING\'s preferred name. string_id: blank when STRING does not '
+                       'know the protein (it then has no interactions). degree: interactions '
+                       f'with the other proteins here at score ≥ {p["required_score"]}.')
+        e = pd.DataFrame()
+        if not edges.empty:
+            e = pd.DataFrame({'group_a': edges['stringId_A'].map(group_of).values,
+                              'group_b': edges['stringId_B'].map(group_of).values,
+                              'name_a': edges['preferredName_A'].values,
+                              'name_b': edges['preferredName_B'].values})
+            for c in ('score', 'nscore', 'fscore', 'pscore', 'ascore', 'escore', 'dscore',
+                      'tscore'):
+                if c in edges:
+                    e[c] = pd.to_numeric(edges[c], errors='coerce').values
+        else:
+            e = pd.DataFrame(columns=['group_a', 'group_b', 'name_a', 'name_b', 'score'])
+        ctx.table(e, f'string_{key}_edges.tsv', f'STRING interactions: {key}', index=False,
+                  caption=f'{p["network_type"].capitalize()} network, score ≥ '
+                          f'{p["required_score"] / 1000:g}.',
+                  info='One row per interaction. score: STRING combined score (0-1). The '
+                       'evidence channels: nscore neighbourhood, fscore gene fusion, pscore '
+                       'phylogenetic profile, ascore co-expression, escore experiments, '
+                       'dscore databases, tscore text mining.')
+        summ[key] = {'proteins': int(len(t)), 'in_string': len(mapped), 'edges': int(len(e))}
+        print(f'  {key}: {summ[key]}')
+    ctx.summary = {'comparisons': summ, 'string_version': version, 'species': taxid,
+                   'network_type': p['network_type'], 'required_score': p['required_score']}
+
+
+def _annot_lists(ctx, prefix):
+    """{comparison: table} of the annotate node's <prefix>_<key>.tsv files."""
+    d = os.path.dirname(ctx.inp('annot', 'stage.json'))
+    keys = list((ctx.rec('annot').get('summary', {}) or {}).get('comparisons', {}))
+    out = {}
+    for k in keys:
+        f = os.path.join(d, f'{prefix}_{k}.tsv')
+        if os.path.exists(f):
+            out[k] = pd.read_csv(f, sep='\t')
+    return out
+
+
+def plot_step_compartments(ctx):
+    tabs = _annot_lists(ctx, 'compartments')
+    dirs = _directions(ctx) if ctx.has('de') else {}
+    titles = {k: dirs.get(k) or _direction(k) for k in tabs}
+    for i, chunk in enumerate([list(tabs)[j:j + 6] for j in range(0, max(len(tabs), 1), 6)]):
+        ctx.plot(lambda c=chunk: plot_compartments({k: tabs[k] for k in c},
+                                                   {k: titles[k] for k in c}),
+                 f'compartments{"" if i == 0 else f"_{i + 1}"}.png', 'Compartments',
+                 info='One panel per comparison; one row per compartment. Bars: log2 of how '
+                      'much more common the compartment is among the up (blue) / down '
+                      '(orange) proteins than among all measured proteins with a compartment '
+                      '(0: as expected). * adjusted p < 0.05, ** < 0.01 (one-sided Fisher, '
+                      'more or fewer than expected). Numbers: proteins of the list in the '
+                      'compartment.')
+
+
+def plot_step_complexes(ctx):
+    d = os.path.dirname(ctx.inp('annot', 'stage.json'))
+    cx = _annot_lists(ctx, 'complexes')
+    dirs = _directions(ctx) if ctx.has('de') else {}
+    if not cx:
+        note = (ctx.rec('annot').get('summary', {}) or {}).get('note', '')
+        ctx.plot(lambda: plot_complexes(None, None, 0, note or 'No complexes with enough '
+                                        'measured subunits'), 'complexes.png', 'Complex subunits')
+        return
+    for k, t in cx.items():
+        f = os.path.join(d, f'complex_members_{k}.tsv')
+        m = pd.read_csv(f, sep='\t', dtype={'Protein.Group': str}, keep_default_na=False,
+                        na_values=['']) if os.path.exists(f) else pd.DataFrame()
+        dd = dirs.get(k) or _direction(k)
+        ctx.plot(lambda t=t, m=m, dd=dd, k=k: plot_complexes(t, m, ctx.params['top_n'],
+                                                             title=f'{k}\nup: {dd["up"]}'),
+                 f'complexes_{k}.png', f'Complex subunits: {k}',
+                 info='One row per complex: those with the smallest adjusted p for more '
+                      'subunits up or down than expected first. One dot per subunit, coloured '
+                      'by its log2 fold change (red: up, blue: down); hollow grey: not '
+                      'measured; a black ring: in the up / down list. Right: measured / all '
+                      'subunits, and the subunits up / down.')
+
+
+def plot_step_string(ctx):
+    d = os.path.dirname(ctx.inp('string', 'stage.json'))
+    summ = (ctx.rec('string').get('summary', {}) or {})
+    keys = list(summ.get('comparisons', {}))
+    dirs = _directions(ctx) if ctx.has('de') else {}
+    if not keys:
+        ctx.plot(lambda: plot_string_network(None, None, 0, summ.get('note', 'No proteins')),
+                 'string.png', 'STRING network')
+        return
+    for k in keys:
+        nf, ef = (os.path.join(d, f'string_{k}_{w}.tsv') for w in ('nodes', 'edges'))
+        if not os.path.exists(nf):
+            continue
+        nodes = pd.read_csv(nf, sep='\t', dtype={'Protein.Group': str})
+        edges = pd.read_csv(ef, sep='\t', dtype={'group_a': str, 'group_b': str}) \
+            if os.path.exists(ef) else pd.DataFrame()
+        dd = dirs.get(k) or _direction(k)
+        ctx.plot(lambda n=nodes, e=edges, k=k, dd=dd: plot_string_network(
+            n, e, ctx.params['label_max'], title=f'{k}\nred: {dd["up"]}'),
+                 f'string_{k}.png', f'STRING network: {k}',
+                 caption=f'STRING {summ.get("string_version", "")}, {summ.get("network_type", "")} '
+                         f'network, score ≥ {summ.get("required_score", "")}.',
+                 info='Proteins with at least one interaction; colour: log2 fold change (red '
+                      'up, blue down); size: interactions; line width: STRING score. Layout: '
+                      'force-directed (connected proteins close together). Proteins without '
+                      'interactions are counted below the plot.')
+
+
 STEP_FUNCS = {
     'read': step_read, 'channel_norm': step_channel_norm, 'channel_split': step_channel_split,
     'precursor_filter': step_precursor_filter, 'peptide_filter': step_peptide_filter,
@@ -3832,6 +4366,9 @@ STEP_FUNCS = {
     'plot_de_heatmap': plot_step_de_heatmap, 'plot_enrich_dot': plot_step_enrich_dot,
     'plot_rna_de_overlap': plot_step_rna_de_overlap,
     'plot_rna_go_overlap': plot_step_rna_go_overlap,
+    'annotate': step_annotate, 'string_network': step_string_network,
+    'plot_compartments': plot_step_compartments, 'plot_complexes': plot_step_complexes,
+    'plot_string': plot_step_string,
 }
 assert set(STEP_FUNCS) == set(opt.STEP_IDS), set(opt.STEP_IDS) ^ set(STEP_FUNCS)
 

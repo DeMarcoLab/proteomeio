@@ -66,6 +66,8 @@ CONFIG_VERSION = 2
 
 DEFAULT_CONTAM_KEYWORDS = ['Buffer', 'Chromacare', 'HeLa']
 ORGANISMS = ['hsapiens', 'mmusculus', 'rnorvegicus', 'drerio', 'dmelanogaster', 'celegans']
+TAXIDS = {'hsapiens': 9606, 'mmusculus': 10090, 'rnorvegicus': 10116, 'drerio': 7955,
+          'dmelanogaster': 7227, 'celegans': 6239}
 NODE_ID = re.compile(r'[a-z0-9_]{1,32}')
 
 # Field types: bool, int, float, text, list (of words), lines (one entry per
@@ -566,6 +568,62 @@ STEPS = [
          {'key': 'qval_cutoff', 'label': 'Report terms with adjusted p below',
           'type': 'float', 'default': 0.05, 'advanced': True},
      ]},
+    {'id': 'annotate', 'title': 'Localization & complexes', 'kind': 'data', 'code': 1,
+     'needs': ['de', 'qcmat', 'features?', 'quant?'], 'provides': ['annot'], 'skip': 'off',
+     'short': '{go_organism}, {evidence} evidence',
+     'desc': 'Where the up / down proteins of each comparison are (GO cellular component, '
+             'rolled up to main compartments) and which protein complexes they belong to '
+             '(Complex Portal): compartments and complexes over-represented among them, and '
+             'each complex\'s subunits with their fold changes.',
+     'fields': [
+         {'key': 'go_organism', 'label': 'Organism', 'type': 'enum', 'default': 'hsapiens',
+          'choices': ORGANISMS},
+         {'key': 'pval_thresh', 'label': 'P-value threshold', 'type': 'float', 'default': 0.01,
+          'help': 'The up / down lists, as in the Enrichment step.'},
+         {'key': 'fc_min', 'label': 'Min |log2 FC| for the lists', 'type': 'float',
+          'default': 1.0},
+         {'key': 'evidence', 'label': 'Compartment annotations', 'type': 'enum',
+          'default': 'all', 'choices': ['all', 'experimental'],
+          'labels': {'all': 'Every evidence code',
+                     'experimental': 'Experimental evidence only'},
+          'help': 'GO cellular component annotations of the organism\'s OrgDb (R). '
+                  'Experimental: EXP, IDA, IPI, IMP, IGI, IEP and high-throughput codes.'},
+         {'key': 'complexes', 'label': 'Protein complexes', 'type': 'bool', 'default': True,
+          'help': 'Complex Portal (EBI), downloaded at run time into ~/.cache/proteomeio '
+                  '(needs internet on the node once; then reused for 90 days).'},
+         {'key': 'complex_file', 'label': 'Complex Portal file', 'type': 'path', 'default': '',
+          'when': {'complexes': True}, 'advanced': True,
+          'help': 'A Complex Portal complextab file (<taxid>.tsv, from '
+                  'ftp.ebi.ac.uk/pub/databases/intact/complex/current/complextab/) to use '
+                  'instead of the download, for nodes without internet.'},
+         {'key': 'min_measured', 'label': 'Complexes with at least this many subunits '
+                                          'measured', 'type': 'int', 'default': 2,
+          'when': {'complexes': True}},
+     ]},
+    {'id': 'string_network', 'title': 'STRING network', 'kind': 'data', 'code': 1,
+     'needs': ['de', 'qcmat', 'features?', 'quant?'], 'provides': ['string'], 'skip': 'off',
+     'short': '{network_type}, score ≥ {required_score}',
+     'desc': 'Known and predicted interactions among the up / down proteins of each '
+             'comparison, from the STRING web API (string-db.org). Sends the proteins\' '
+             'accessions to string-db.org; needs internet on the node.',
+     'fields': [
+         {'key': 'go_organism', 'label': 'Organism', 'type': 'enum', 'default': 'hsapiens',
+          'choices': ORGANISMS},
+         {'key': 'pval_thresh', 'label': 'P-value threshold', 'type': 'float', 'default': 0.01,
+          'help': 'The up / down lists, as in the Enrichment step.'},
+         {'key': 'fc_min', 'label': 'Min |log2 FC| for the lists', 'type': 'float',
+          'default': 1.0},
+         {'key': 'max_proteins', 'label': 'At most this many proteins per comparison',
+          'type': 'int', 'default': 300, 'help': 'The most significant first.'},
+         {'key': 'required_score', 'label': 'Minimum interaction score', 'type': 'int',
+          'default': 700,
+          'help': 'STRING combined score, 0-1000: 400 medium, 700 high, 900 highest '
+                  'confidence.'},
+         {'key': 'network_type', 'label': 'Network', 'type': 'enum', 'default': 'functional',
+          'choices': ['functional', 'physical'],
+          'labels': {'functional': 'Functional associations',
+                     'physical': 'Physical interactions (same complex)'}},
+     ]},
     {'id': 'cluster_profiles', 'title': 'Profile clusters', 'kind': 'data', 'code': 1,
      'needs': ['de', 'quant', 'qcmat', 'matrix?', 'features?'], 'provides': ['clusters'],
      'skip': 'off', 'short': '{method}, k = {k}',
@@ -847,6 +905,21 @@ PLOTS = [
     {'id': 'plot_enrich_dot', 'title': 'Enrichment dot plot', 'icon': 'Dot',
      'needs': ['enrich'], 'attach': ['enrich'],
      'fields': [{'key': 'top_n', 'label': 'Terms per list', 'type': 'int', 'default': 15}]},
+    {'id': 'plot_compartments', 'title': 'Compartments', 'icon': 'Loc',
+     'needs': ['annot'], 'attach': ['annotate'],
+     'desc': 'Per comparison: how much more (or less) common each compartment is among the '
+             'up / down proteins than among all measured proteins.', 'fields': []},
+    {'id': 'plot_complexes', 'title': 'Complex subunits', 'icon': 'Cpx',
+     'needs': ['annot'], 'attach': ['annotate'],
+     'desc': 'Per comparison: the complexes most changed, one dot per subunit coloured by '
+             'its fold change (hollow: not measured).',
+     'fields': [{'key': 'top_n', 'label': 'Complexes per comparison', 'type': 'int',
+                 'default': 25}]},
+    {'id': 'plot_string', 'title': 'STRING network', 'icon': 'Net',
+     'needs': ['string'], 'attach': ['string_network'],
+     'desc': 'Per comparison: the proteins with interactions, coloured by fold change.',
+     'fields': [{'key': 'label_max', 'label': 'Label at most this many proteins',
+                 'type': 'int', 'default': 80}]},
     {'id': 'plot_rna_de_overlap', 'title': 'DE: protein vs RNA', 'icon': 'PvR',
      'needs': ['rna_de', 'rna', 'de', 'features?'], 'attach': ['rna_de'],
      'desc': 'Per comparison, on genes measured in both: DE genes shared (up / down) with '
@@ -902,7 +975,7 @@ _CHAIN = ['precursor_filter', 'peptide_filter', 'protein_sets', 'contaminants', 
           'samples',
           'run_filter',
           'run_cut', 'qc_matrix', 'outlier_qc', 'feature_cut', 'normalize', 'quant',
-          'de_fit', 'correct', 'enrich', 'cluster_profiles']
+          'de_fit', 'correct', 'enrich', 'annotate', 'cluster_profiles']
 _SKIPPED = {'peptide_filter', 'protein_sets', 'protein_select', 'run_cut', 'outlier_qc', 'normalize', 'cluster_profiles',
             'channel_norm', 'growth_rate', 'turnover_rates', 'turnover_fit'}
 _DEFAULT_PLOTS = {
@@ -914,6 +987,7 @@ _DEFAULT_PLOTS = {
     'de_fit': ['plot_volcano', 'plot_pval_hist', 'plot_ma', 'plot_de_overlap'],
     'correct': ['plot_pca', 'plot_mds', 'plot_de_heatmap', 'plot_sample_corr'],
     'enrich': ['plot_enrich_dot'],
+    'annotate': ['plot_compartments', 'plot_complexes'],
 }
 
 
