@@ -931,6 +931,80 @@ class MultiReportTest(_ReportFixture, unittest.TestCase):
         self.assertEqual(set(c['category']), {'only_dros', 'big', 'other'})
         self.assertTrue(os.path.exists(os.path.join(out, plots['p91']['dir'], 'set_counts.png')))
 
+    def test_run_overview(self):
+        """The Read step's runs table: identifications at 1%, protein groups per
+        organism, and DIA-NN's .stats.tsv when it is beside the report."""
+        rows = []
+        for run, n_h, n_y in (('r1', 12, 11), ('r2', 10, 0)):
+            for i in range(n_h):
+                rows.append((run, f'H{i}', f'P{i}', f'X{i}_HUMAN', 0.001))
+            for i in range(n_y):
+                rows.append((run, f'Y{i}', f'Q{i}', f'X{i}_YEAST', 0.001))
+            rows.append((run, 'bad', 'Z1', 'Z1_HUMAN', 0.5))
+        df = pd.DataFrame(rows, columns=['Run', 'Precursor.Id', 'Protein.Group', 'Protein.Names',
+                                         'Q.Value'])
+        df['PG.Q.Value'] = 0.001
+        d = os.path.join(self.out, 'overview')
+        os.makedirs(d)
+        rep = os.path.join(d, 'report.parquet')
+        pd.DataFrame({'File.Name': [r'D:\\data\\r1.raw', '/x/r2.d'], 'MS1.Signal': [1e9, 2e9],
+                      'FWHM.RT': [0.1, 0.2]}).to_csv(os.path.join(d, 'report.stats.tsv'),
+                                                     sep='\t', index=False)
+        t = stages._run_overview(df, [('a', rep)], {'sources': ['a']})
+        self.assertEqual(t.loc['r1', 'precursors_id'], 23)
+        self.assertEqual(t.loc['r1', 'protein_groups_HUMAN'], 12)
+        self.assertEqual(t.loc['r2', 'protein_groups_YEAST'], 0)
+        self.assertEqual(t.loc['r2', 'ms1_signal'], 2e9)
+        self.assertEqual(t.loc['r1', 'fwhm_rt'], 0.1)
+        one = stages._run_overview(df[df['Protein.Names'].str.endswith('HUMAN')], [('a', rep + 'x')],
+                                   {'sources': ['a']})
+        self.assertEqual([c for c in one.columns if c.startswith('protein_groups_')], ['protein_groups_id'])
+        self.assertNotIn('ms1_signal', one.columns)
+
+    def test_auto_compare(self):
+        """Protein sets turned on with nothing given: the two organisms are
+        compared both ways, and the step's default plots are drawn."""
+        out = os.path.join(self.out, 'autocmp')
+        os.makedirs(out)
+        samples = [{'run': r, 'include': True, 'condition': r.split('_')[1]} for r in self.runs]
+        cfg = self.multi_config('merge', samples)
+        for n in cfg['nodes'].values():
+            if n['step'] == 'read':
+                n['params']['report'] = self.report_d
+                n['params']['report_label'] = ''
+            if n['step'] == 'protein_sets':
+                n['skip'] = False
+                n['params'] = {}
+        st = stages.run(out, config=cfg)
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        sm = self.node(out, 'protein_sets')['record']['summary']
+        self.assertEqual(sorted(sm['comparisons']), ['DROME vs HUMAN', 'HUMAN vs DROME'])
+        self.assertIn('DROME.clean', sm['sets'])
+        self.assertIn('HUMAN.degen', sm['sets'])
+        status = o.status(out)['nodes']
+        ps = next(r['id'] for r in status if r['step'] == 'protein_sets')
+        drawn = {r['step']: r for r in status if r['step'] in ('plot_set_counts', 'plot_set_summary')
+                 and cfg['nodes'][r['id']]['parent'] == ps}
+        self.assertEqual(sorted(drawn), ['plot_set_counts', 'plot_set_summary'])
+        for r in drawn.values():
+            self.assertTrue(r['record']['manifest']['plots'], r['step'])
+
+    def test_auto_comparisons_many(self):
+        orgs = ['HUMAN'] * 12 + ['YEAST'] * 12 + ['ECOLI'] * 11 + ['PIG'] * 3 + ['BOVIN'] * 12
+        t = pd.DataFrame({'organism': orgs + ['HUMAN+YEAST', 'unknown'],
+                          'contaminant': [False] * 38 + [True] * 12 + [False, False]},
+                         index=[f'G{i}' for i in range(len(orgs) + 2)])
+        sets, how = {}, {}
+        pairs = stages._auto_comparisons(t, sets, how)
+        # BOVIN: contaminants only; PIG: too few.
+        self.assertEqual(pairs, [(o, f'not_{o}', o) for o in ('ECOLI', 'HUMAN', 'YEAST')])
+        self.assertEqual(int(sets['not_HUMAN'].sum()), 12 + 11 + 3 + 1)
+        self.assertTrue(sets['not_HUMAN']['G50'])          # HUMAN+YEAST: also yeast
+        self.assertFalse(sets['not_HUMAN']['G51'])         # unknown
+        one = pd.DataFrame({'organism': ['HUMAN'] * 20, 'contaminant': False})
+        self.assertEqual(stages._auto_comparisons(one, {}, {}), [])
+
     def test_match_by_precursor(self):
         q = pd.DataFrame({'Run': ['a', 'a', 'b'], 'Precursor.Id': ['x', 'y', 'x']})
         r = pd.DataFrame({'Run': ['a', 'b'], 'Precursor.Id': ['x', 'y']}, index=[10, 11])

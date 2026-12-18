@@ -856,6 +856,77 @@ def _read_reports(p, verbose=False):
     return combine_reports(frames, p.get('combine') or 'merge')
 
 
+_OVERVIEW_Q = 0.01
+_OVERVIEW_MIN_ORG = 10
+# DIA-NN's per-run statistics (<report>.stats.tsv), as columns of the runs table.
+_STATS_COLS = {'Total.Quantity': 'total_quantity', 'MS1.Signal': 'ms1_signal',
+               'MS2.Signal': 'ms2_signal', 'FWHM.RT': 'fwhm_rt',
+               'Median.Mass.Acc.MS1': 'mass_acc_ms1', 'Median.Mass.Acc.MS2': 'mass_acc_ms2',
+               'Median.RT.Prediction.Acc': 'rt_prediction_acc'}
+
+
+def _stats_path(path):
+    for ext in ('.parquet', '.tsv'):
+        if path.endswith(ext):
+            return path[:-len(ext)] + '.stats.tsv'
+    return path + '.stats.tsv'
+
+
+def _run_overview(df, srcs, combined):
+    """Per run: identifications at 1% (precursors, peptides, protein groups,
+    and protein groups per organism when the report has several), and
+    DIA-NN's run statistics when the report has its .stats.tsv beside it."""
+    run = df['Run'].astype(str)
+    ok = pd.Series(True, index=df.index)
+    for c in ('Q.Value', 'PG.Q.Value'):
+        if c in df:
+            ok &= df[c] <= _OVERVIEW_Q
+    d, r = df[ok], run[ok]
+    out = pd.DataFrame(index=pd.Index(sorted(run.unique()), name='Run'))
+    for col, name in (('Precursor.Id', 'precursors_id'), ('Stripped.Sequence', 'peptides_id'),
+                      ('Protein.Group', 'protein_groups_id')):
+        if col in d:
+            out[name] = d.groupby(r)[col].nunique().reindex(out.index).fillna(0).astype(int)
+    if 'Protein.Names' in d and 'Protein.Group' in d and len(d):
+        pg = d['Protein.Group'].astype(str)
+        org = _organisms(d['Protein.Names'].astype(str).groupby(pg).first())
+        size = org[(org != '') & ~org.str.contains('+', regex=False)].value_counts()
+        orgs = sorted(size.index[size >= _OVERVIEW_MIN_ORG])
+        if len(orgs) >= 2:
+            per = pd.DataFrame({'Run': r, 'org': pg.map(org)}).assign(pg=pg.values)
+            for o in orgs:
+                n = per[per['org'] == o].groupby('Run')['pg'].nunique()
+                out[f'protein_groups_{o}'] = n.reindex(out.index).fillna(0).astype(int)
+    if 'Precursor.Quantity' in d:
+        out['median_precursor_quantity'] = d.groupby(r)['Precursor.Quantity'].median().reindex(out.index)
+    if 'RT' in d:
+        out['rt_min'] = d.groupby(r)['RT'].min().reindex(out.index)
+        out['rt_max'] = d.groupby(r)['RT'].max().reindex(out.index)
+    # DIA-NN stats, keyed on the raw file name (as the report's Run is).
+    distinct = combined.get('mode') == 'distinct' and len(srcs) > 1
+    stats = []
+    for label, path in srcs:
+        sp = _stats_path(path)
+        if not os.path.exists(sp):
+            continue
+        try:
+            s = pd.read_csv(sp, sep='\t')
+        except Exception as exc:
+            print(f'  Note: could not read {sp}: {exc}')
+            continue
+        if 'File.Name' not in s:
+            continue
+        base = s['File.Name'].astype(str).str.replace('\\', '/', regex=False).str.rsplit('/', n=1).str[-1]
+        base = base.str.replace(r'\.(raw|d|mzML|wiff|dia)$', '', regex=True, flags=re.I)
+        s.index = (label + '/' + base) if distinct else base
+        stats.append(s[[c for c in _STATS_COLS if c in s]].rename(columns=_STATS_COLS))
+    if stats:
+        st = pd.concat(stats)
+        st = st[~st.index.duplicated()]
+        out = out.join(st, how='left')
+    return out
+
+
 def step_read(ctx):
     p = ctx.params
     df, combined = _read_reports(p, verbose=True)
@@ -889,15 +960,25 @@ def step_read(ctx):
                          if 'Precursor.Id' in df else df.groupby('Run').size()})
     runs.index = runs.index.astype(str)
     runs.index.name = 'Run'
+    runs = runs.join(_run_overview(df, opt.report_sources(p), combined))
     runs['duplicate_of'] = pd.Series(dups, dtype=object).reindex(runs.index)
-    caption = 'Runs left after the name filter; duplicate_of names a run with identical content.'
+    caption = ('Runs left after the name filter. n_precursors: every precursor in the report; '
+               f'the _id counts are at Q.Value and PG.Q.Value <= {_OVERVIEW_Q:g}. '
+               'duplicate_of names a run with identical content.')
     if 'Source' in df:
         order = {lab: i for i, lab in enumerate(combined['sources'])}
         runs['Source'] = (df.groupby('Run')['Source']
                           .agg(lambda x: ','.join(sorted(set(x), key=order.get)))
                           .reindex(runs.index))
         caption += ' Source: the report(s) the run is in.'
-    ctx.table(runs, 'runs.csv', 'Runs in the report', caption=caption)
+    ctx.table(runs, 'runs.csv', 'Runs in the report', caption=caption, item=('run', None),
+              info='precursors_id / peptides_id / protein_groups_id: identified at Q.Value and '
+                   f'PG.Q.Value <= {_OVERVIEW_Q:g}. protein_groups_<ORG>: of those, the groups of '
+                   'each organism (UniProt species code; shown when the report has two or more '
+                   f'with {_OVERVIEW_MIN_ORG}+ groups). median_precursor_quantity, rt_min / '
+                   'rt_max: of the identified precursors. total_quantity, ms1_signal, ms2_signal, '
+                   'fwhm_rt (min), mass_acc_ms1 / mass_acc_ms2 (ppm), rt_prediction_acc: '
+                   "DIA-NN's run statistics (the report's .stats.tsv), when it is beside the report.")
     multiplexed = len(found) >= 2
     print(f'  {len(runs)} runs, {df["Protein.Group"].nunique()} protein groups'
           + (f'; multiplexed, channels {found}' if multiplexed else '; label-free'))
@@ -1183,6 +1264,46 @@ def _sharing(clean, t, query, ref, p):
     return res
 
 
+_AUTO_COMPARE_MIN = 10
+
+
+def _auto_comparisons(t, sets, how):
+    """The comparisons of the organisms when none is given: [(query,
+    reference, prefix)]. Organisms with at least _AUTO_COMPARE_MIN protein
+    groups that are not contaminants; two are compared both ways, more each
+    against all the others (a set not_<organism>, added to *sets*)."""
+    real = t[~t['contaminant'].astype(bool)]
+    n = real['organism'].value_counts()
+    orgs = sorted(o for o, k in n.items()
+                  if k >= _AUTO_COMPARE_MIN and o != 'unknown' and '+' not in o
+                  and opt.SET_NAME.fullmatch(o))
+    small = sorted(o for o, k in n.items() if k < _AUTO_COMPARE_MIN and o != 'unknown')
+    if len(orgs) < 2:
+        return []
+    if small:
+        print(f'  organisms not compared (under {_AUTO_COMPARE_MIN} protein groups): '
+              + ', '.join(small[:8]) + (' ...' if len(small) > 8 else ''))
+    for o in orgs:
+        if o not in sets:
+            sets[o], how[o] = t['organism'] == o, f'organism:{o}'
+    if len(orgs) == 2:
+        a, b = orgs
+        pairs = [(a, b, a), (b, a, b)]
+    else:
+        codes = t['organism'].str.split('+')
+        notc = ~t['contaminant'].astype(bool)
+        pairs = []
+        for o in orgs:
+            name = f'not_{o}'
+            if name not in sets:
+                sets[name] = notc & codes.map(
+                    lambda xs, o=o: any(x != o and x != 'unknown' for x in xs))
+                how[name] = f'not contaminant & organism other than {o}'
+            pairs.append((o, name, o))
+    print('  comparing the organisms: ' + '; '.join(f'{q} vs {r}' for q, r, _ in pairs))
+    return pairs
+
+
 def step_protein_sets(ctx):
     p = ctx.params
     clean = _clean(ctx)
@@ -1201,6 +1322,8 @@ def step_protein_sets(ctx):
                 sets[src], how[src] = t['source'].str.split('+').map(lambda xs: src in xs), \
                     f'source:{src}'
     pending = opt.parse_compare(p['compare'])
+    if not pending and p['auto_compare']:
+        pending = _auto_comparisons(t, sets, how)
     compared = {}
 
     def run_comparisons():
@@ -2417,11 +2540,20 @@ def plot_step_set_summary(ctx):
     sizes = pd.read_csv(ctx.inp('psets', 'set_sizes.csv'), keep_default_na=False)
     cat, cats, what = _stack_of(ctx, t, sizes, p['compare'] or '')
     if ' vs ' not in what:
-        raise ValueError('needs a shared-precursor comparison in the Protein sets step')
+        why = 'no shared-precursor comparison in the Protein sets step (one organism?)'
+        print(f'  Precursors per protein group skipped: {why}')
+        ctx.skipped.append({'file': 'precursors_per_group.png',
+                            'title': 'Precursors per protein group', 'reason': why})
+        return
     cat = cat.dropna()
     gr = gr[gr['Protein.Group'].isin(cat.index)]
+    per = p['per']
+    if per not in ('run', 'all') and not ctx.has('runs'):
+        # Attached to the Protein sets step (above Samples): all runs together.
+        print(f'  rows per {per} need the Samples step above; all runs together')
+        per = 'all'
     rows = []
-    for label, rs in _columns_of(ctx, p['per'], p['kept_only']):
+    for label, rs in _columns_of(ctx, per, p['kept_only']):
         sub = gr[gr['Run'].isin(rs)]
         n = sub.groupby('Protein.Group')['n_precursors'].max()
         for c in cats:

@@ -224,6 +224,12 @@ STEPS = [
                   'sets first.clean, first.mixed, first.degen (first.vs.second.clean ... when '
                   'a set is compared more than once), which later rules can use, and the '
                   'group of the second set sharing most precursors (partner).'},
+         {'key': 'auto_compare', 'label': 'With no comparison given, compare the organisms',
+          'type': 'bool', 'default': True,
+          'help': 'When the comparisons above are empty and the data has two or more organisms '
+                  '(each with at least 10 protein groups that are not contaminants): two '
+                  'organisms are compared both ways (A vs B, B vs A); with more, each one '
+                  'against all the others (set not_A). Gives A.clean, A.mixed, A.degen.'},
          {'key': 'match', 'label': 'Precursors match by', 'type': 'enum', 'default': 'mz_rt',
           'choices': ['mz_rt', 'precursor'],
           'labels': {'mz_rt': 'm/z and retention-time window (co-eluting interference)',
@@ -807,7 +813,7 @@ PLOTS = [
                  'labels': {'group': 'By whole group id',
                             'accession': 'By accession (groups sharing an accession match)'}}]},
     {'id': 'plot_set_counts', 'title': 'Protein sets per run', 'icon': 'Set',
-     'needs': ['psets', 'runs?'], 'attach': [],
+     'needs': ['psets', 'runs?'], 'attach': ['protein_sets'],
      'desc': 'Protein groups (or peptides) identified in each run, stacked by their category '
              'in a shared-precursor comparison (clean / mixed / degen / contaminant) or by '
              'protein set; single-peptide groups in that run hatched. Runs in blocks by '
@@ -851,7 +857,7 @@ PLOTS = [
          {'key': 'kept_only', 'label': 'Kept runs only', 'type': 'bool', 'default': True},
      ]},
     {'id': 'plot_set_summary', 'title': 'Precursors per protein group', 'icon': 'PpG',
-     'needs': ['psets', 'runs?'], 'attach': [],
+     'needs': ['psets', 'runs?'], 'attach': ['protein_sets'],
      'desc': 'Geometric mean of the precursors identified per protein group, by shared-precursor '
              'category and group of runs; with the distribution per category.',
      'fields': [
@@ -988,6 +994,7 @@ _DEFAULT_PLOTS = {
     'correct': ['plot_pca', 'plot_mds', 'plot_de_heatmap', 'plot_sample_corr'],
     'enrich': ['plot_enrich_dot'],
     'annotate': ['plot_compartments', 'plot_complexes'],
+    'protein_sets': ['plot_set_counts', 'plot_set_summary'],
 }
 
 
