@@ -1386,14 +1386,21 @@ def _psets(ctx):
     return t.set_index('Protein.Group')
 
 
+def _set_names(ctx):
+    """The set names of the Protein sets step above (empty without one)."""
+    if not ctx.has('psets'):
+        return set()
+    known = set(n for v in _psets(ctx)['sets'] for n in v.split(';') if n)
+    sizes = pd.read_csv(ctx.inp('psets', 'set_sizes.csv'), keep_default_na=False)
+    return known | set(sizes['set'].astype(str))
+
+
 def _set_members(ctx, names):
     """Protein groups in any of the named sets (Protein sets step above)."""
     if not ctx.has('psets'):
         raise ValueError('choosing protein sets needs a Protein sets step above')
     t = _psets(ctx)
-    known = set(n for v in t['sets'] for n in v.split(';') if n)
-    sizes = pd.read_csv(ctx.inp('psets', 'set_sizes.csv'), keep_default_na=False)
-    known |= set(sizes['set'].astype(str))
+    known = _set_names(ctx)
     bad = [n for n in names if n not in known]
     if bad:
         raise ValueError(f'no protein set named {", ".join(bad)} (sets: {", ".join(sorted(known))})')
@@ -2281,10 +2288,48 @@ def _genemap(ctx, key, ldf, prefix, up=(), down=()):
               item=('protein', 'Protein.Group'))
 
 
+def _enrich_detected(ctx, ids):
+    """The Enrichment step's 'detected' analysis: the detected protein groups
+    against the organism's whole proteome (clusterProfiler with no universe:
+    every gene the OrgDb annotates; g:Profiler: its annotated genome)."""
+    p = ctx.params
+    ids = list(ids)
+    if p['go_method'] == 'gprofiler':
+        if p['database'] != 'GO':
+            raise ValueError('g:Profiler runs GO only here; use clusterProfiler '
+                             f'for {p["database"]}')
+        import scanpy as sc
+        res = sc.queries.enrich(ids, org=p['go_organism'],
+                                gprofiler_kwargs={'user_threshold': float(p['qval_cutoff'])})
+    else:
+        res, _ = _run_enrich_r(ctx, 'ora', pd.DataFrame({'gene': _enrich_ids(ids),
+                                                          'direction': 'up'}), 'detected')
+    if not res.empty:
+        ctx.table(res, 'enrich_detected.tsv',
+                  f'{p["database"]}: detected proteins vs the proteome', index=False,
+                  caption=f'Terms over-represented among the {len(ids)} detected protein '
+                          f'groups, against every annotated gene of {p["go_organism"]}.',
+                  info=_ora_info(p).replace('all quantified proteins (the universe)',
+                                            'the whole proteome (every annotated gene)')
+                  .replace('BgRatio: the same for the universe',
+                           'BgRatio: the same for the proteome'))
+    print(f'  {len(ids)} detected protein groups -> {len(res)} terms against the proteome')
+    return {'proteins': int(len(ids)), 'terms': int(len(res))}
+
+
 def step_enrich(ctx):
     p = ctx.params
     universe = list(_qcmat(ctx).columns)
     kept = _kept_proteins(ctx, universe)
+    if p['analysis'] == 'detected':
+        res = _enrich_detected(ctx, kept)
+        shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
+        ctx.summary = {'analysis': 'detected', 'database': p['database'], 'detected': res,
+                       'comparisons': {}}
+        return
+    if not ctx.has('de'):
+        raise ValueError('up / down lists and GSEA need a differential-abundance step above; '
+                         'choose "Detected proteins vs the whole proteome" to run without one')
     dirs = _directions(ctx)
     out = {}
     for key, ldf in _dea_tables(ctx, kept).items():
@@ -2384,7 +2429,8 @@ def step_set_enrich(ctx):
         raise ValueError('give the protein sets to test')
     t = _psets(ctx)
     gr = pd.read_parquet(ctx.inp('psets', 'group_runs.parquet'))
-    universe = (_set_members(ctx, [p['universe']]) if p['universe'].strip()
+    proteome = p.get('background') == 'proteome'
+    universe = (_set_members(ctx, [p['universe']]) if p['universe'].strip() and not proteome
                 else set(gr['Protein.Group'].astype(str)))
     groups = _run_groups(ctx, p['per'])
     lists = {}
@@ -2416,7 +2462,8 @@ def step_set_enrich(ctx):
             res, _ = _run_enrich_r(ctx, 'ora',
                                    pd.DataFrame({'gene': _enrich_ids(sorted(members)),
                                                  'direction': 'up'}),
-                                   f'set_{safe}', universe=_enrich_ids(sorted(universe)),
+                                   f'set_{safe}',
+                                   universe=None if proteome else _enrich_ids(sorted(universe)),
                                    p=dict(rp, go_organism=org))
         except Exception as exc:
             print(f'  {label} failed: {exc}')
@@ -2424,18 +2471,19 @@ def step_set_enrich(ctx):
             continue
         if not res.empty:
             name = f'enrich_{safe}.tsv'
+            against = ('the whole proteome (every annotated gene)' if proteome else
+                       f'{p["universe"] or "every protein group identified"} '
+                       f'({len(universe)})')
             ctx.table(res, name, f'{p["database"]}: {label}', index=False,
                       caption=f'Terms over-represented among the {len(members)} protein groups '
-                              f'of {label}, against '
-                              f'{p["universe"] or "every protein group identified"} '
-                              f'({len(universe)}); {org}.',
+                              f'of {label}, against {against}; {org}.',
                       info=_ora_info(rp))
             files[label] = name
         out[label] = {'proteins': int(len(members)), 'terms': int(len(res)), 'organism': org}
         print(f'  {label}: {len(members)} protein groups -> {len(res)} terms ({org})')
     opt.write_json(ctx.path('set_enrich.json'), {'lists': list(lists), 'files': files})
     shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
-    ctx.summary = {'lists': out, 'universe': int(len(universe))}
+    ctx.summary = {'lists': out, 'universe': 'proteome' if proteome else int(len(universe))}
 
 
 def _columns_of(ctx, per, kept_only):
@@ -2964,8 +3012,11 @@ def step_rna_de(ctx):
           + ' (adj. p < 0.05)')
 
     enrich = {}
-    if p['enrich'] and ctx.has('enrich'):
-        _, ep, _ = ctx.provider('enrich')
+    ep = ctx.provider('enrich')[1] if p['enrich'] and ctx.has('enrich') else None
+    if ep and ep['analysis'] == 'detected':
+        print('  the Enrichment step above tests the detected proteins, not comparisons: '
+              'no RNA enrichment')
+    elif ep:
         if ep['analysis'] == 'ora' and ep['go_method'] == 'gprofiler':
             print('  Note: the protein enrichment used g:Profiler; the RNA runs clusterProfiler '
                   'with the same database and thresholds')
@@ -3786,6 +3837,8 @@ def plot_step_enrich_dot(ctx):
     dirs = _directions(ctx) if ctx.has('de') else {}
 
     def _title(n):
+        if n == 'enrich_detected':
+            return 'Detected proteins\nvs the whole proteome'
         side = None
         key = n[len('gsea_'):] if n.startswith('gsea_') else n[len('enrich_'):]
         if n.startswith('enrich_'):
@@ -3802,20 +3855,29 @@ def plot_step_enrich_dot(ctx):
         tables[t] = pd.read_csv(f, sep='\t') if os.path.exists(f) else pd.DataFrame()
         if n in notes:
             titled[t] = notes[n]
+    if summ.get('analysis') == 'detected' and 'enrich_detected' not in names:
+        tables['Detected proteins\nvs the whole proteome'] = pd.DataFrame()
     if not tables:
         titled[''] = 'No DE comparisons were enriched'
     x = 'NES (normalised enrichment score)' if gsea else 'gene ratio'
-    info = (f'One panel per list: the top {ctx.params["top_n"]} terms by adjusted p. Panel '
-            'titles name the comparison and which proteins the list holds'
-            + (' (an "up" list: proteins with a positive fold change; "down": negative).'
-               if not gsea else ' (for GSEA, what a positive NES means).') + '\n'
-            + (f'x: {x}; > 0: the set is concentrated at the top of the ranking (the '
-               'proteins named in the panel title), < 0: at the bottom (the opposite side).'
-               if gsea else
-               f'x: {x}, the fraction of the list\'s annotated proteins that carry the term.')
-            + '\nDot size: proteins in the list with the term' + (' (set size for GSEA)' if gsea
-                                                                   else '')
-            + '. Colour: -log10 adjusted p (brighter / yellow is more significant).')
+    if summ.get('analysis') == 'detected':
+        info = (f'The top {ctx.params["top_n"]} terms by adjusted p among the detected protein '
+                'groups, tested against every annotated gene of the organism.\n'
+                'x: gene ratio, the fraction of the detected proteins (with any annotation) '
+                'that carry the term. Dot size: detected proteins with the term. Colour: '
+                '-log10 adjusted p (brighter / yellow is more significant).')
+    else:
+        info = (f'One panel per list: the top {ctx.params["top_n"]} terms by adjusted p. Panel '
+                'titles name the comparison and which proteins the list holds'
+                + (' (an "up" list: proteins with a positive fold change; "down": negative).'
+                   if not gsea else ' (for GSEA, what a positive NES means).') + '\n'
+                + (f'x: {x}; > 0: the set is concentrated at the top of the ranking (the '
+                   'proteins named in the panel title), < 0: at the bottom (the opposite side).'
+                   if gsea else
+                   f'x: {x}, the fraction of the list\'s annotated proteins that carry the term.')
+                + '\nDot size: proteins in the list with the term' + (' (set size for GSEA)' if gsea
+                                                                       else '')
+                + '. Colour: -log10 adjusted p (brighter / yellow is more significant).')
     items = list(tables.items())
     for i in range(0, max(len(items), 1), 8):
         ctx.fig(plot_enrich_dot(dict(items[i:i + 8]), ctx.params['top_n'], titled),
@@ -4023,6 +4085,84 @@ def _de_lists(ctx, p):
     return out
 
 
+def _match_groups(groups, entries, genes):
+    """(protein groups matched, entries matching none): each entry a protein
+    group, a UniProt accession of one, or a gene (case ignored)."""
+    gset = set(groups)
+    by_acc, by_gene = {}, {}
+    for g in groups:
+        for a in _accessions(g):
+            by_acc.setdefault(a.upper(), []).append(g)
+        for x in str(genes.get(g, '')).split(';'):
+            if x:
+                by_gene.setdefault(x.upper(), []).append(g)
+    hit, miss = [], []
+    for e in entries:
+        e = str(e).strip()
+        if not e:
+            continue
+        m = ([e] if e in gset else by_acc.get(strip_source(e).upper())
+             or by_gene.get(e.upper()) or [])
+        hit += m
+        if not m:
+            miss.append(e)
+    return list(dict.fromkeys(hit)), miss
+
+
+def _scope_lists(ctx, p):
+    """(mode, {list: table}) for the Localization and STRING steps. mode
+    'de': the comparisons' up / down lists (_de_lists); 'detected': one list,
+    every detected protein; 'subset': one list per protein set named and one
+    ('selected') of the proteins named. Tables: indexed by the proteins the
+    list is drawn from, with log2FC, P.value, adj.P.Val (NaN unless fc_from
+    names a comparison) and list ('up' / 'down' / 'in' / '')."""
+    mode = p.get('proteins') or 'de'
+    if mode == 'de':
+        return mode, _de_lists(ctx, p)
+    kept = _kept_proteins(ctx, list(_qcmat(ctx).columns))
+    base = pd.DataFrame({'log2FC': np.nan, 'P.value': np.nan, 'adj.P.Val': np.nan},
+                        index=kept)
+    key = (p.get('fc_from') or '').strip()
+    if key:
+        if not ctx.has('de'):
+            raise ValueError(f'colouring by the fold change of {key} needs a '
+                             'differential-abundance step above')
+        tabs = _de_lists(ctx, dict(p, pval_thresh=0.0, fc_min=0.0))
+        if key not in tabs:
+            raise ValueError(f'no comparison {key} (comparisons: {", ".join(tabs) or "none"})')
+        cols = ['log2FC', 'P.value', 'adj.P.Val']
+        base[cols] = tabs[key].reindex(kept)[cols].to_numpy()
+    if mode == 'detected':
+        return mode, {'detected': base.assign(list='in')}
+    known = _set_names(ctx)
+    entries = [str(e).strip() for e in p.get('subset') or [] if str(e).strip()]
+    lists = {}
+    for name in (e for e in entries if e in known):
+        m = _set_members(ctx, [name])
+        lists[name] = base.assign(list=np.where(base.index.isin(m), 'in', ''))
+        print(f'  {name}: {int(base.index.isin(m).sum())} detected protein groups')
+    loose = [e for e in entries if e not in known]
+    if loose:
+        hit, miss = _match_groups(list(kept), loose, _protein_genes(ctx))
+        if miss:
+            print(f'  Warning: {len(miss)} of the proteins given match no detected protein '
+                  f'group: {miss[:10]}{" ..." if len(miss) > 10 else ""}')
+        lists['selected'] = base.assign(list=np.where(base.index.isin(hit), 'in', ''))
+        print(f'  selected: {len(hit)} protein groups')
+    if not lists:
+        raise ValueError('give the protein sets or proteins to look at')
+    return mode, lists
+
+
+def _scope_title(mode, key, ctx, fc_from=''):
+    """A plot title for one list of _scope_lists."""
+    if mode == 'de':
+        d = (_directions(ctx) if ctx.has('de') else {}).get(key) or _direction(key)
+        return f'{key}\nup: {d["up"]}'
+    name = 'All detected proteins' if key == 'detected' else key
+    return name + (f'\ncolour: log2 FC of {fc_from}' if fc_from else '')
+
+
 def _fisher_greater(a, b, c, d, alternative='greater'):
     """One-sided Fisher exact p for the 2x2 table [[a, b], [c, d]]."""
     from scipy.stats import fisher_exact
@@ -4061,6 +4201,29 @@ def _run_annotate_r(ctx, ids, organism, experimental=False):
         err = ' '.join(err.replace('Execution halted', '').split())
         raise RuntimeError(f'annotate.r failed (exit {r.returncode}): {err[-400:]}')
     return pd.read_csv(out, dtype=str, keep_default_na=False)
+
+
+def _proteome_compartments(ctx, organism, experimental=False):
+    """({compartment: genes of the organism in it}, genes with any compartment,
+    genes in the proteome) from annotate.r's whole-proteome counts."""
+    import subprocess
+    work = ctx.subdir('work')
+    inp, comp, out, prot = (os.path.join(work, f) for f in
+                            ('none.csv', 'compartments.csv', 'none_annot.csv', 'proteome.csv'))
+    pd.DataFrame({'id': []}).to_csv(inp, index=False)
+    pd.DataFrame(COMPARTMENTS, columns=['go', 'name']).to_csv(comp, index=False)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'annotate.r')
+    r = subprocess.run([ctx.rscript, script, inp, comp, _ORGDB_MAP.get(organism, 'org.Hs.eg.db'),
+                        out, '1' if experimental else '0', prot], capture_output=True, text=True)
+    print(r.stdout)
+    if r.returncode != 0:
+        print(r.stderr)
+        err = r.stderr[r.stderr.rfind('Error'):] if 'Error' in r.stderr else r.stderr
+        raise RuntimeError(f'annotate.r (proteome) failed (exit {r.returncode}): '
+                           f'{" ".join(err.split())[-400:]}')
+    t = pd.read_csv(prot, keep_default_na=False)
+    per = {str(n): int(g) for n, g in zip(t['name'], t['genes']) if str(n)}
+    return per, int(t.loc[t['name'].astype(str) == '', 'genes'].iloc[0]), int(t['proteome'].iloc[0])
 
 
 def _cache_dir(*parts):
@@ -4129,10 +4292,10 @@ def _read_complexes(path):
 
 def step_annotate(ctx):
     p = ctx.params
-    lists = _de_lists(ctx, p)
+    mode, lists = _scope_lists(ctx, p)
     measured = sorted({g for t in lists.values() for g in t.index})
     if not measured:
-        ctx.summary = {'comparisons': {}, 'note': 'no DE comparisons'}
+        ctx.summary = {'comparisons': {}, 'note': 'no DE comparisons', 'mode': mode}
         return
     complexes, cnote = [], ''
     if p['complexes']:
@@ -4143,6 +4306,10 @@ def step_annotate(ctx):
         except Exception as exc:
             cnote = f'complexes skipped: {exc}'
             print(f'  {cnote}')
+    # Against the whole proteome: all detected proteins, or chosen ones if asked.
+    vs_proteome = mode == 'detected' or (mode == 'subset' and p.get('background') == 'proteome')
+    prot = (_proteome_compartments(ctx, p['go_organism'], p['evidence'] == 'experimental')
+            if vs_proteome or (mode == 'detected' and complexes) else None)
     # Gene symbols and compartments: the measured groups and every complex subunit.
     sub_accs = sorted({a for _, _, subs in complexes for s in subs for a in s})
     groups_ids = [';'.join(_accessions(g)) or str(g) for g in measured]
@@ -4167,6 +4334,7 @@ def step_annotate(ctx):
                    'blank: none of them, or the protein did not map to a gene of the '
                    f'organism\'s OrgDb. Evidence: {p["evidence"]}.')
     names = [n for _, n in COMPARTMENTS]
+    sides = ('up', 'down') if mode == 'de' else ('in',)
     summ = {}
     acc_group = {}
     for g in measured:
@@ -4174,47 +4342,73 @@ def step_annotate(ctx):
             acc_group.setdefault(a, g)
     for key, t in lists.items():
         res = {}
-        # Compartments: each list against the measured proteins with any compartment.
+        # Compartments: each list against the measured proteins with any
+        # compartment, or against the organism's genes with any.
         annotated = [g for g in t.index if comps.get(g)]
         rows = []
-        for side in ('up', 'down'):
+        for side in sides:
             lst = [g for g in annotated if t.at[g, 'list'] == side]
             for c in names:
-                inc = [g for g in annotated if c in comps[g]]
                 a = sum(1 for g in lst if c in comps[g])
-                n, K, N = len(lst), len(inc), len(annotated)
-                fold = (a / n) / (K / N) if n and K else np.nan
-                pv = _fisher_greater(a, n - a, K - a, N - K - n + a) if n and K else np.nan
-                pf = (_fisher_greater(a, n - a, K - a, N - K - n + a, 'less')
-                      if n and K else np.nan)
-                rows.append({'compartment': c, 'list': side, 'in_list': a, 'list_size': n,
-                             'in_measured': K, 'measured': N,
-                             'log2_enrichment': np.log2(fold) if fold and np.isfinite(fold) and fold > 0
-                             else (-np.inf if fold == 0 else np.nan),
-                             'p_more': pv, 'p_fewer': pf,
-                             'genes': ';'.join(sorted(sym_of[g] or g for g in lst
-                                                      if c in comps[g]))})
+                n = len(lst)
+                if prot is not None and vs_proteome:
+                    K, N = prot[0].get(c, 0), prot[1]
+                else:
+                    K, N = sum(1 for g in annotated if c in comps[g]), len(annotated)
+                ok = n and K and N >= max(n, K)
+                fold = (a / n) / (K / N) if ok else np.nan
+                d_ = max(N - K - n + a, 0)
+                pv = _fisher_greater(a, n - a, max(K - a, 0), d_) if ok else np.nan
+                pf = _fisher_greater(a, n - a, max(K - a, 0), d_, 'less') if ok else np.nan
+                row = {'compartment': c, 'list': side, 'in_list': a, 'list_size': n}
+                if mode == 'de':
+                    row.update(in_measured=K, measured=N)
+                else:
+                    row.update(in_background=K, background_size=N,
+                               background='proteome' if vs_proteome else 'detected')
+                row.update({'log2_enrichment': np.log2(fold) if fold and np.isfinite(fold)
+                            and fold > 0 else (-np.inf if fold == 0 else np.nan),
+                            'p_more': pv, 'p_fewer': pf,
+                            'genes': ';'.join(sorted(sym_of[g] or g for g in lst
+                                                     if c in comps[g]))})
+                rows.append(row)
         ct = pd.DataFrame(rows)
-        for side in ('up', 'down'):
+        for side in sides:
             m = ct['list'] == side
             ct.loc[m, 'adj_p_more'] = _bh_adjust(ct.loc[m, 'p_more'])
             ct.loc[m, 'adj_p_fewer'] = _bh_adjust(ct.loc[m, 'p_fewer'])
-        d = _directions(ctx).get(key) or _direction(key)
+        if mode == 'de':
+            d = _directions(ctx).get(key) or _direction(key)
+            cap = f'up: proteins {d["up"]}; down: proteins {d["down"]}.'
+            bg = ('in_measured / measured: the same among all measured proteins.')
+        else:
+            d = None
+            what = 'all detected proteins' if key == 'detected' else f'the proteins of {key}'
+            cap = (f'list "in": {what}, against '
+                   + ('the whole proteome (the organism\'s genes with a UniProt entry).'
+                      if vs_proteome else 'all detected proteins.'))
+            bg = ('in_background / background_size: the same among the '
+                  + ('organism\'s genes (UniProt entries) with any compartment.'
+                     if vs_proteome else 'detected proteins with any compartment.'))
         ctx.table(ct, f'compartments_{key}.tsv', f'Compartments: {key}', index=False,
-                  caption=f'up: proteins {d["up"]}; down: proteins {d["down"]}.',
+                  caption=cap,
                   info='One row per compartment and list. in_list / list_size: proteins of '
                        'the list in the compartment / in the list (proteins with any '
-                       'compartment only). in_measured / measured: the same among all measured '
-                       'proteins. log2_enrichment: log2 of the first fraction over the '
-                       'second. p_more / p_fewer: one-sided Fisher tests for more / fewer than '
-                       'expected; adj_: Benjamini-Hochberg within the list.')
-        res['compartments_up'] = int(((ct['list'] == 'up') & (ct['adj_p_more'] < 0.05)).sum())
-        res['compartments_down'] = int(((ct['list'] == 'down') & (ct['adj_p_more'] < 0.05)).sum())
+                       f'compartment only). {bg} log2_enrichment: log2 of the first fraction '
+                       'over the second. p_more / p_fewer: one-sided Fisher tests for more / '
+                       'fewer than expected; adj_: Benjamini-Hochberg within the list.')
+        for side in sides:
+            res[f'compartments_{side}'] = int(((ct['list'] == side)
+                                               & (ct['adj_p_more'] < 0.05)).sum())
         # Complexes.
         if complexes:
             crow, mrow = [], []
-            nl = {s: int((t['list'] == s).sum()) for s in ('up', 'down')}
+            nl = {s: int((t['list'] == s).sum()) for s in sides}
             N = len(t)
+            # All detected: each complex's measured subunits against the
+            # fraction of the proteome detected (binomial).
+            frac = (len(t) / prot[2] if mode == 'detected' and prot is not None and prot[2]
+                    else None)
             for cid, cname, subs in complexes:
                 sg = []
                 for accs in subs:
@@ -4224,15 +4418,26 @@ def step_annotate(ctx):
                 if len(set(meas)) < p['min_measured']:
                     continue
                 um = list(dict.fromkeys(meas))
-                cnt = {s: sum(1 for g in um if t.at[g, 'list'] == s) for s in ('up', 'down')}
-                pv = {s: (_fisher_greater(cnt[s], len(um) - cnt[s], nl[s] - cnt[s],
-                                          N - len(um) - nl[s] + cnt[s]) if nl[s] else np.nan)
-                      for s in ('up', 'down')}
+                cnt = {s: sum(1 for g in um if t.at[g, 'list'] == s) for s in sides}
+                if mode == 'detected':
+                    from scipy.stats import binom
+                    k_ = min(len(um), len(subs))
+                    pv = {'in': float(binom.sf(k_ - 1, len(subs), min(frac, 1.0)))
+                          if frac else np.nan}
+                else:
+                    pv = {s: (_fisher_greater(cnt[s], len(um) - cnt[s], nl[s] - cnt[s],
+                                              N - len(um) - nl[s] + cnt[s]) if nl[s] else np.nan)
+                          for s in sides}
                 fc = t.loc[um, 'log2FC']
-                crow.append({'complex': cid, 'name': cname, 'subunits': len(subs),
-                             'measured': len(um), 'up': cnt['up'], 'down': cnt['down'],
-                             'mean_log2FC': float(fc.mean()), 'median_log2FC': float(fc.median()),
-                             'p_up': pv['up'], 'p_down': pv['down']})
+                row = {'complex': cid, 'name': cname, 'subunits': len(subs),
+                       'measured': len(um)}
+                if mode == 'de':
+                    row.update(up=cnt['up'], down=cnt['down'])
+                else:
+                    row.update(in_list=cnt['in'])
+                row.update(mean_log2FC=float(fc.mean()), median_log2FC=float(fc.median()))
+                row.update({f'p_{s}': pv[s] for s in sides})
+                crow.append(row)
                 for i, (accs, g) in enumerate(zip(subs, sg)):
                     mrow.append({'complex': cid, 'name': cname, 'subunit': i + 1,
                                  'accessions': ';'.join(accs),
@@ -4244,35 +4449,60 @@ def step_annotate(ctx):
                                  'list': t.at[g, 'list'] if g else ''})
             if crow:
                 cx = pd.DataFrame(crow)
-                cx['adj_p_up'] = _bh_adjust(cx['p_up'])
-                cx['adj_p_down'] = _bh_adjust(cx['p_down'])
-                cx['best_adj_p'] = cx[['adj_p_up', 'adj_p_down']].min(axis=1)
-                cx = cx.sort_values(['best_adj_p', 'mean_log2FC'],
-                                    key=lambda v: v if v.name == 'best_adj_p' else -v.abs())
+                for s_ in sides:
+                    cx[f'adj_p_{s_}'] = _bh_adjust(cx[f'p_{s_}'])
+                cx['best_adj_p'] = cx[[f'adj_p_{s_}' for s_ in sides]].min(axis=1)
+                if mode == 'de':
+                    cx = cx.sort_values(['best_adj_p', 'mean_log2FC'],
+                                        key=lambda v: v if v.name == 'best_adj_p' else -v.abs())
+                else:
+                    cx['fraction'] = cx['in_list'] / cx['subunits']
+                    cx = cx.sort_values(['best_adj_p', 'fraction', 'in_list'],
+                                        ascending=[True, False, False])
+                if mode == 'de':
+                    cinfo = ('up / down: measured subunits in the up / down lists. p_up / p_down: '
+                             'one-sided Fisher tests for more subunits in the list than expected '
+                             'from the list\'s size')
+                    ccap = (f'Complexes with at least {p["min_measured"]} subunits measured; '
+                            f'up: proteins {d["up"]}.')
+                elif mode == 'detected':
+                    cinfo = ('in_list: subunits detected; fraction: of all subunits. p_in: '
+                             'binomial test for more subunits detected than expected from the '
+                             f'fraction of the proteome detected ({frac:.3f})' if frac else
+                             'in_list: subunits detected; fraction: of all subunits')
+                    ccap = (f'Complexes with at least {p["min_measured"]} subunits detected, '
+                            'the best covered first.')
+                else:
+                    cinfo = ('in_list: measured subunits in the list; fraction: of all subunits. '
+                             'p_in: one-sided Fisher test for more subunits in the list than '
+                             'expected from the list\'s size among the detected proteins')
+                    ccap = (f'Complexes with at least {p["min_measured"]} subunits measured; '
+                            f'list: {key}.')
                 ctx.table(cx, f'complexes_{key}.tsv', f'Complexes: {key}', index=False,
-                          caption=f'Complexes with at least {p["min_measured"]} subunits '
-                                  f'measured; up: proteins {d["up"]}.',
+                          caption=ccap,
                           info='complex, name: Complex Portal. subunits: in the complex; '
                                'measured: subunits measured here (a subunit given as a set '
-                               'of alternatives counts once). up / down: measured subunits in '
-                               'the up / down lists. mean_ / median_log2FC: over the measured '
-                               'subunits. p_up / p_down: one-sided Fisher tests for more '
-                               'subunits in the list than expected from the list\'s size; '
-                               'adj_: Benjamini-Hochberg across complexes.')
+                               f'of alternatives counts once). {cinfo}; adj_: '
+                               'Benjamini-Hochberg across complexes. mean_ / median_log2FC: '
+                               'over the measured subunits (blank without a comparison).')
                 ctx.table(pd.DataFrame(mrow), f'complex_members_{key}.tsv',
                           f'Complex subunits: {key}', index=False,
                           item=('protein', 'Protein.Group'),
                           info='One row per subunit of each complex listed: its UniProt '
                                'accessions (several: alternatives), gene, the protein group '
-                               'measuring it (blank: not measured) and its fold change.')
+                               'measuring it (blank: not measured), its fold change and the '
+                               'list it is in.')
                 res['complexes'] = int(len(cx))
                 res['complexes_changed'] = int((cx['best_adj_p'] < 0.05).sum())
         summ[key] = res
         print(f'  {key}: {res}')
     shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
-    ctx.summary = {'comparisons': summ, 'proteins': len(measured),
+    ctx.summary = {'comparisons': summ, 'proteins': len(measured), 'mode': mode,
+                   'fc_from': (p.get('fc_from') or '').strip() if mode != 'de' else '',
                    'with_compartment': int(sum(1 for g in measured if comps[g])),
                    'complexes_known': len(complexes), 'evidence': p['evidence']}
+    if prot is not None:
+        ctx.summary['proteome'] = {'genes': prot[2], 'with_compartment': prot[1]}
     if cnote:
         ctx.summary['note'] = cnote
 
@@ -4306,15 +4536,28 @@ def _string_api(method, data, fmt='tsv'):
 def step_string_network(ctx):
     p = ctx.params
     taxid = opt.TAXIDS[p['go_organism']]
-    lists = _de_lists(ctx, p)
+    mode, lists = _scope_lists(ctx, p)
     dia_genes = _protein_genes(ctx)
-    chosen = {}
+    abundance = None
+    if mode != 'de':
+        # The most abundant first: mean log abundance over the QC matrix's runs.
+        q = _qcmat(ctx)
+        abundance = q.fillna(np.nanmin(q.to_numpy(float))).mean(axis=0)
+    chosen, total = {}, {}
     for key, t in lists.items():
-        sel = t[t['list'] != ''].sort_values('P.value').head(p['max_proteins'])
+        sel = t[t['list'] != '']
+        total[key] = len(sel)
+        if abundance is None:
+            sel = sel.sort_values('P.value')
+        else:
+            sel = sel.loc[abundance.reindex(sel.index).sort_values(ascending=False).index]
+        sel = sel.head(p['max_proteins'])
         if len(sel):
             chosen[key] = sel
     if not chosen:
-        ctx.summary = {'comparisons': {}, 'note': 'no proteins pass the cutoffs'}
+        ctx.summary = {'comparisons': {}, 'mode': mode,
+                       'note': 'no proteins pass the cutoffs' if mode == 'de'
+                       else 'no proteins in the lists'}
         return
     groups = sorted({g for t in chosen.values() for g in t.index})
     query = {g: (_accessions(g) or [str(g)])[0] for g in groups}
@@ -4356,11 +4599,17 @@ def step_string_network(ctx):
             'log2FC': t['log2FC'].values, 'P.value': t['P.value'].values,
             'adj.P.Val': t['adj.P.Val'].values, 'list': t['list'].values,
             'degree': [int(deg.get(g, 0)) for g in t.index]})
-        d = _directions(ctx).get(key) or _direction(key)
+        if mode == 'de':
+            d = _directions(ctx).get(key) or _direction(key)
+            ncap = (f'The up / down proteins (up: {d["up"]}), at most {p["max_proteins"]}, '
+                    'the most significant first.')
+        else:
+            what = 'detected proteins' if key == 'detected' else f'proteins of {key}'
+            ncap = (f'The {len(t)} most abundant {what}' if total[key] > len(t)
+                    else f'The {len(t)} {what}') + '.'
         ctx.table(nodes, f'string_{key}_nodes.tsv', f'STRING proteins: {key}', index=False,
                   item=('protein', 'Protein.Group'),
-                  caption=f'The up / down proteins (up: {d["up"]}), at most '
-                          f'{p["max_proteins"]}, the most significant first.',
+                  caption=ncap,
                   info='name: STRING\'s preferred name. string_id: blank when STRING does not '
                        'know the protein (it then has no interactions). degree: interactions '
                        f'with the other proteins here at score ≥ {p["required_score"]}.')
@@ -4384,8 +4633,11 @@ def step_string_network(ctx):
                        'phylogenetic profile, ascore co-expression, escore experiments, '
                        'dscore databases, tscore text mining.')
         summ[key] = {'proteins': int(len(t)), 'in_string': len(mapped), 'edges': int(len(e))}
+        if total[key] > len(t):
+            summ[key]['of'] = int(total[key])
         print(f'  {key}: {summ[key]}')
     ctx.summary = {'comparisons': summ, 'string_version': version, 'species': taxid,
+                   'mode': mode, 'fc_from': (p.get('fc_from') or '').strip() if mode != 'de' else '',
                    'network_type': p['network_type'], 'required_score': p['required_score']}
 
 
@@ -4401,26 +4653,39 @@ def _annot_lists(ctx, prefix):
     return out
 
 
+def _annot_mode(ctx, art):
+    summ = ctx.rec(art).get('summary', {}) or {}
+    return summ.get('mode') or 'de', summ.get('fc_from') or ''
+
+
 def plot_step_compartments(ctx):
     tabs = _annot_lists(ctx, 'compartments')
-    dirs = _directions(ctx) if ctx.has('de') else {}
-    titles = {k: dirs.get(k) or _direction(k) for k in tabs}
+    mode, fc_from = _annot_mode(ctx, 'annot')
+    titles = {k: _scope_title(mode, k, ctx) for k in tabs}
+    if mode == 'de':
+        info = ('One panel per comparison; one row per compartment. Bars: log2 of how much '
+                'more common the compartment is among the up (blue) / down (orange) proteins '
+                'than among all measured proteins with a compartment (0: as expected).')
+    else:
+        bg = next((str(t['background'].iloc[0]) for t in tabs.values()
+                   if 'background' in t and len(t)), 'detected')
+        info = ('One panel per list; one row per compartment. Bars: log2 of how much more '
+                'common the compartment is among the list\'s proteins than among '
+                + ('all genes of the organism (UniProt entries)' if bg == 'proteome'
+                   else 'all detected proteins') + ' with a compartment (0: as expected).')
     for i, chunk in enumerate([list(tabs)[j:j + 6] for j in range(0, max(len(tabs), 1), 6)]):
         ctx.plot(lambda c=chunk: plot_compartments({k: tabs[k] for k in c},
                                                    {k: titles[k] for k in c}),
                  f'compartments{"" if i == 0 else f"_{i + 1}"}.png', 'Compartments',
-                 info='One panel per comparison; one row per compartment. Bars: log2 of how '
-                      'much more common the compartment is among the up (blue) / down '
-                      '(orange) proteins than among all measured proteins with a compartment '
-                      '(0: as expected). * adjusted p < 0.05, ** < 0.01 (one-sided Fisher, '
-                      'more or fewer than expected). Numbers: proteins of the list in the '
-                      'compartment.')
+                 info=info + ' * adjusted p < 0.05, ** < 0.01 (one-sided Fisher, more or fewer '
+                             'than expected). Numbers: proteins of the list in the '
+                             'compartment.')
 
 
 def plot_step_complexes(ctx):
     d = os.path.dirname(ctx.inp('annot', 'stage.json'))
     cx = _annot_lists(ctx, 'complexes')
-    dirs = _directions(ctx) if ctx.has('de') else {}
+    mode, fc_from = _annot_mode(ctx, 'annot')
     if not cx:
         note = (ctx.rec('annot').get('summary', {}) or {}).get('note', '')
         ctx.plot(lambda: plot_complexes(None, None, 0, note or 'No complexes with enough '
@@ -4430,22 +4695,31 @@ def plot_step_complexes(ctx):
         f = os.path.join(d, f'complex_members_{k}.tsv')
         m = pd.read_csv(f, sep='\t', dtype={'Protein.Group': str}, keep_default_na=False,
                         na_values=['']) if os.path.exists(f) else pd.DataFrame()
-        dd = dirs.get(k) or _direction(k)
-        ctx.plot(lambda t=t, m=m, dd=dd, k=k: plot_complexes(t, m, ctx.params['top_n'],
-                                                             title=f'{k}\nup: {dd["up"]}'),
-                 f'complexes_{k}.png', f'Complex subunits: {k}',
-                 info='One row per complex: those with the smallest adjusted p for more '
-                      'subunits up or down than expected first. One dot per subunit, coloured '
-                      'by its log2 fold change (red: up, blue: down); hollow grey: not '
-                      'measured; a black ring: in the up / down list. Right: measured / all '
-                      'subunits, and the subunits up / down.')
+        title = _scope_title(mode, k, ctx, fc_from)
+        if mode == 'de':
+            info = ('One row per complex: those with the smallest adjusted p for more subunits '
+                    'up or down than expected first. One dot per subunit, coloured by its log2 '
+                    'fold change (red: up, blue: down); hollow grey: not measured; a black '
+                    'ring: in the up / down list. Right: measured / all subunits, and the '
+                    'subunits up / down.')
+        else:
+            info = ('One row per complex: those with the smallest adjusted p for more subunits '
+                    + ('detected' if mode == 'detected' else 'in the list')
+                    + ' than expected first. One dot per subunit'
+                    + (f', coloured by its log2 fold change in {fc_from} (red: up, blue: down)'
+                       if fc_from else ', filled: measured')
+                    + '; hollow grey: not measured; a black ring: in the list. Right: '
+                      'measured / all subunits, and the subunits in the list.')
+        ctx.plot(lambda t=t, m=m, title=title: plot_complexes(t, m, ctx.params['top_n'],
+                                                              title=title),
+                 f'complexes_{k}.png', f'Complex subunits: {k}', info=info)
 
 
 def plot_step_string(ctx):
     d = os.path.dirname(ctx.inp('string', 'stage.json'))
     summ = (ctx.rec('string').get('summary', {}) or {})
     keys = list(summ.get('comparisons', {}))
-    dirs = _directions(ctx) if ctx.has('de') else {}
+    mode, fc_from = summ.get('mode') or 'de', summ.get('fc_from') or ''
     if not keys:
         ctx.plot(lambda: plot_string_network(None, None, 0, summ.get('note', 'No proteins')),
                  'string.png', 'STRING network')
@@ -4457,14 +4731,17 @@ def plot_step_string(ctx):
         nodes = pd.read_csv(nf, sep='\t', dtype={'Protein.Group': str})
         edges = pd.read_csv(ef, sep='\t', dtype={'group_a': str, 'group_b': str}) \
             if os.path.exists(ef) else pd.DataFrame()
-        dd = dirs.get(k) or _direction(k)
-        ctx.plot(lambda n=nodes, e=edges, k=k, dd=dd: plot_string_network(
-            n, e, ctx.params['label_max'], title=f'{k}\nred: {dd["up"]}'),
+        title = _scope_title(mode, k, ctx, fc_from)
+        if mode == 'de':
+            title = title.replace('\nup: ', '\nred: ')
+        ctx.plot(lambda n=nodes, e=edges, title=title: plot_string_network(
+            n, e, ctx.params['label_max'], title=title),
                  f'string_{k}.png', f'STRING network: {k}',
                  caption=f'STRING {summ.get("string_version", "")}, {summ.get("network_type", "")} '
                          f'network, score ≥ {summ.get("required_score", "")}.',
                  info='Proteins with at least one interaction; colour: log2 fold change (red '
-                      'up, blue down); size: interactions; line width: STRING score. Layout: '
+                      'up, blue down; one colour when there is none); size: interactions; '
+                      'line width: STRING score. Layout: '
                       'force-directed (connected proteins close together). Proteins without '
                       'interactions are counted below the plot.')
 

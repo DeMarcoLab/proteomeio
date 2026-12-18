@@ -3,6 +3,7 @@
 # with every ancestor term: OrgDb GOALL) of protein identifiers.
 #
 #   Rscript annotate.r <input_csv> <compartments_csv> <orgdb> <out_csv> [experimental]
+#                      [proteome_csv]
 #
 # input_csv        : column id (UniProt accessions, ";"-separated groups, or symbols)
 # compartments_csv : columns go,name (the compartments to report)
@@ -10,6 +11,9 @@
 # experimental     : 1 to count only annotations with experimental evidence
 #                    (EXP, IDA, IPI, IMP, IGI, IEP and the high-throughput HTP, HDA,
 #                    HMP, HGI, HEP); default 0 (every evidence code)
+# proteome_csv     : if given, the whole proteome's counts: columns name, genes (genes
+#                    of the organism with a UniProt entry annotated to the compartment;
+#                    name "" : with any of them), proteome (genes with a UniProt entry)
 #
 # Identifiers are mapped as in enrich.r: UniProt accessions with the OrgDb,
 # the rest taken as gene symbols (case ignored).
@@ -87,3 +91,27 @@ cat(sprintf("%d identifiers with a compartment\n", sum(nzchar(compartments))))
 write.csv(data.frame(id = ids, symbol = ifelse(is.na(symbol), "", symbol),
                      compartments = compartments),
           out_csv, row.names = FALSE)
+
+if (length(args) >= 6 && nzchar(args[[6]])) {
+    genes <- if ("UNIPROT" %in% keytypes(orgdb)) {
+        m <- suppressMessages(AnnotationDbi::select(orgdb, keys = keys(orgdb, keytype = "UNIPROT"),
+                                                    columns = "ENTREZID", keytype = "UNIPROT"))
+        unique(na.omit(m$ENTREZID))
+    } else keys(orgdb, keytype = "ENTREZID")
+    per_go <- lapply(comp$go, function(go) {
+        a <- tryCatch(suppressMessages(AnnotationDbi::select(orgdb, keys = go,
+                                                             columns = c("ENTREZID", "EVIDENCEALL"),
+                                                             keytype = "GOALL")),
+                      error = function(e) NULL)
+        if (is.null(a)) return(character(0))
+        if (experimental) a <- a[a$EVIDENCEALL %in% EXPERIMENTAL, ]
+        intersect(unique(na.omit(a$ENTREZID)), genes)
+    })
+    names_u <- unique(comp$name)
+    per_name <- lapply(names_u, function(nm) unique(unlist(per_go[comp$name == nm])))
+    any_c <- unique(unlist(per_name))
+    write.csv(data.frame(name = c(names_u, ""), genes = c(lengths(per_name), length(any_c)),
+                         proteome = length(genes)),
+              args[[6]], row.names = FALSE)
+    cat(sprintf("proteome: %d genes, %d with a compartment\n", length(genes), length(any_c)))
+}

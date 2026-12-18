@@ -1470,24 +1470,28 @@ def plot_compartments(tables, directions=None):
     if not tables:
         return _empty_fig('No comparisons with compartments')
     directions = directions or {}
+    bgcol = lambda t: 'in_measured' if 'in_measured' in t else 'in_background'  # noqa: E731
     comps = list(dict.fromkeys(c for t in tables.values() for c in t['compartment']))
-    comps = [c for c in comps if any(((t['compartment'] == c) & (t['in_measured'] > 0)).any()
+    comps = [c for c in comps if any(((t['compartment'] == c) & (t[bgcol(t)] > 0)).any()
                                      for t in tables.values())]
     n = len(tables)
     fig, axes = plt.subplots(1, n, figsize=(3.6 * n + 1.6, 0.34 * len(comps) + 1.6),
                              sharey=True, squeeze=False)
-    colours = {'up': '#2f6fd0', 'down': '#d97a1f'}
+    colours = {'up': '#2f6fd0', 'down': '#d97a1f', 'in': '#4a7fb5'}
     y = np.arange(len(comps))
     for ax, (key, t) in zip(axes[0], tables.items()):
         lim = 1.0
-        for k, side in enumerate(('up', 'down')):
+        sides = [x for x in ('up', 'down', 'in') if (t['list'] == x).any()]
+        for k, side in enumerate(sides):
             s = t[t['list'] == side].set_index('compartment').reindex(comps)
             v = s['log2_enrichment'].astype(float).replace(-np.inf, np.nan)
             floor = -3.0
             vals = v.fillna(0).clip(lower=floor).to_numpy()
-            off = -0.2 if side == 'up' else 0.2
-            ax.barh(y + off, vals, height=0.38, color=colours[side],
-                    label=f'{side} ({int(np.nan_to_num(s["list_size"].max()))})')
+            off = 0.0 if len(sides) == 1 else (-0.2 if k == 0 else 0.2)
+            ax.barh(y + off, vals, height=0.38 if len(sides) > 1 else 0.6,
+                    color=colours[side],
+                    label=f'{side if side != "in" else "list"} '
+                          f'({int(np.nan_to_num(s["list_size"].max()))})')
             lim = max(lim, np.nanmax(np.abs(vals)) if len(vals) else 1)
             for i, (val, row) in enumerate(zip(vals, s.itertuples())):
                 if not np.isfinite(getattr(row, 'in_list', np.nan)):
@@ -1502,8 +1506,12 @@ def plot_compartments(tables, directions=None):
         ax.set_yticks(y)
         ax.set_yticklabels(comps, fontsize=8)
         d = directions.get(key) or {}
-        ax.set_title(f'{key}' + (f'\nup: {d["up"]}' if d.get('up') else ''), fontsize=8)
-        ax.set_xlabel('log2 enrichment vs measured', fontsize=8)
+        if isinstance(d, str):
+            ax.set_title(d, fontsize=8)
+        else:
+            ax.set_title(f'{key}' + (f'\nup: {d["up"]}' if d.get('up') else ''), fontsize=8)
+        vs = (str(t['background'].iloc[0]) if 'background' in t and len(t) else 'measured')
+        ax.set_xlabel(f'log2 enrichment vs {vs}', fontsize=8)
         ax.tick_params(axis='x', labelsize=7)
         ax.legend(fontsize=7, loc='lower right', frameon=False)
         ax.grid(axis='x', alpha=0.3)
@@ -1524,7 +1532,8 @@ def plot_complexes(complexes, members, top_n=25, note='', title=''):
     fig_h = 0.32 * len(top) + 1.4
     fig, ax = plt.subplots(figsize=(11, fig_h))
     fcs = members.loc[members['measured'].astype(str).str.lower() == 'true', 'log2FC'].astype(float)
-    vmax = float(np.nanpercentile(np.abs(fcs), 98)) if len(fcs.dropna()) else 1.0
+    has_fc = bool(len(fcs.dropna()))
+    vmax = float(np.nanpercentile(np.abs(fcs), 98)) if has_fc else 1.0
     vmax = max(vmax, 0.5)
     norm = plt.Normalize(-vmax, vmax)
     cmap = plt.get_cmap('RdBu_r')
@@ -1539,7 +1548,7 @@ def plot_complexes(complexes, members, top_n=25, note='', title=''):
                 xs.append(j); ys.append(i); cs.append(float(s.log2FC))
                 ids.append(str(m.loc[s.Index, 'Protein.Group']))
                 labs.append(f'{s.gene} ({row.name})')
-                ring.append(s.list in ('up', 'down'))
+                ring.append(s.list in ('up', 'down', 'in'))
             else:
                 ax.scatter([j], [i], s=34, facecolors='none', edgecolors='0.7', linewidths=0.8)
         if len(m) > max_dots:
@@ -1548,17 +1557,23 @@ def plot_complexes(complexes, members, top_n=25, note='', title=''):
         name = str(row.name)
         name = name if len(name) <= 48 else name[:47] + '…'
         ax.text(-1, i, name, ha='right', va='center', fontsize=8)
-        adj = np.nanmin([getattr(row, 'adj_p_up', np.nan), getattr(row, 'adj_p_down', np.nan)])
-        ax.text(max_dots + 2.2, i, f'{int(row.measured)}/{int(row.subunits)}  '
-                                 f'↑{int(row.up)} ↓{int(row.down)} {_stars(adj) if np.isfinite(adj) else ""}',
+        adj = np.nanmin([getattr(row, f'adj_p_{x}', np.nan) for x in ('up', 'down', 'in')])
+        star = _stars(adj) if np.isfinite(adj) else ''
+        counts = (f'↑{int(row.up)} ↓{int(row.down)}' if hasattr(row, 'up')
+                  else f'in list {int(getattr(row, "in_list", 0))}')
+        ax.text(max_dots + 2.2, i, f'{int(row.measured)}/{int(row.subunits)}  {counts} {star}',
                 va='center', fontsize=7, color='0.25')
-    if xs:
+    if xs and has_fc:
         sc_ = ax.scatter(xs, ys, c=cs, cmap=cmap, norm=norm, s=40,
                          edgecolors=['black' if r else 'none' for r in ring], linewidths=0.9)
         tag_points(sc_, 'protein', ids, labs)
         cb = fig.colorbar(sc_, ax=ax, fraction=0.025, pad=0.12)
         cb.set_label('log2 FC', fontsize=8)
         cb.ax.tick_params(labelsize=7)
+    elif xs:
+        sc_ = ax.scatter(xs, ys, color='#4a7fb5', s=40,
+                         edgecolors=['black' if r else 'none' for r in ring], linewidths=0.9)
+        tag_points(sc_, 'protein', ids, labs)
     ax.set_xlim(-0.8, max_dots + 8)
     ax.set_ylim(len(top) - 0.5, -0.5)
     ax.axis('off')
@@ -1623,17 +1638,23 @@ def plot_string_network(nodes, edges, label_max=80, note='', title=''):
     ax.add_collection(LineCollection(segs, colors='0.55', alpha=0.35,
                                      linewidths=0.4 + 2.0 * np.clip(sc_w - 0.4, 0, 0.6)))
     fc = nd['log2FC'].astype(float).to_numpy()
-    vmax = max(float(np.nanpercentile(np.abs(fc), 98)) if len(fc) else 1.0, 0.5)
+    has_fc = bool(np.isfinite(fc).any())
+    vmax = max(float(np.nanpercentile(np.abs(fc), 98)) if has_fc else 1.0, 0.5)
     deg = nd['degree'].astype(float).to_numpy()
-    sc_ = ax.scatter(pos[:, 0], pos[:, 1], c=fc, cmap='RdBu_r', vmin=-vmax, vmax=vmax,
-                     s=18 + 14 * np.sqrt(deg), edgecolors='0.25', linewidths=0.4, zorder=3)
+    if has_fc:
+        sc_ = ax.scatter(pos[:, 0], pos[:, 1], c=fc, cmap='RdBu_r', vmin=-vmax, vmax=vmax,
+                         s=18 + 14 * np.sqrt(deg), edgecolors='0.25', linewidths=0.4, zorder=3)
+    else:
+        sc_ = ax.scatter(pos[:, 0], pos[:, 1], color='#4a7fb5', s=18 + 14 * np.sqrt(deg),
+                         edgecolors='0.25', linewidths=0.4, zorder=3)
     tag_points(sc_, 'protein', linked, list(nd['name'].astype(str)))
     order = np.lexsort((nd['P.value'].astype(float).to_numpy(), -deg))[:label_max]
     for i in order:
         ax.text(pos[i, 0], pos[i, 1] + 0.025, str(nd['name'].iloc[i]), fontsize=6,
                 ha='center', va='bottom', zorder=4, color='0.15')
-    cb = fig.colorbar(sc_, ax=ax, fraction=0.03, pad=0.02)
-    cb.set_label('log2 FC', fontsize=8)
+    if has_fc:
+        cb = fig.colorbar(sc_, ax=ax, fraction=0.03, pad=0.02)
+        cb.set_label('log2 FC', fontsize=8)
     lone = len(nodes) - len(linked)
     unknown = int((nodes['string_id'].fillna('') == '').sum()) if 'string_id' in nodes else 0
     ax.set_title(title, fontsize=9, loc='left')

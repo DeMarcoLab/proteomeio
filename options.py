@@ -505,21 +505,28 @@ STEPS = [
           'choices': ['batch', 'missingness', 'covariates'], 'when': {'method': 'regress'}},
      ]},
     {'id': 'enrich', 'title': 'Enrichment', 'kind': 'data', 'code': 1,
-     'needs': ['de', 'qcmat', 'features?'], 'provides': ['enrich'], 'skip': 'off',
+     'needs': ['de?', 'qcmat', 'features?'], 'provides': ['enrich'], 'skip': 'off',
+     # An optional need that the parameters make required.
+     'needs_when': {'de': {'analysis': ['ora', 'gsea']}},
      'short': '{analysis} {database} ({go_organism})',
      'desc': 'Over-representation of up / down proteins against the measured background, '
-             'or GSEA on all proteins ranked by the test statistic.',
+             'GSEA on all proteins ranked by the test statistic, or the detected proteins '
+             'against the whole proteome (no comparison needed).',
      'fields': [
          {'key': 'analysis', 'label': 'Analysis', 'type': 'enum', 'default': 'ora',
-          'choices': ['ora', 'gsea'],
+          'choices': ['ora', 'gsea', 'detected'],
           'labels': {'ora': 'Over-representation (up / down lists)',
-                     'gsea': 'GSEA (ranked list)'}},
+                     'gsea': 'GSEA (ranked list)',
+                     'detected': 'Detected proteins vs the whole proteome'},
+          'help': 'Detected: every protein group of the QC matrix (kept by the feature cut, '
+                  'if any) against all annotated genes of the organism; no differential '
+                  'abundance step needed. Up / down lists and GSEA need one above.'},
          {'key': 'database', 'label': 'Gene sets', 'type': 'enum', 'default': 'GO',
           'choices': ['GO', 'KEGG', 'Reactome'],
           'help': 'KEGG is downloaded at run time (needs internet on the node); Reactome '
                   'needs the ReactomePA R package.'},
          {'key': 'go_method', 'label': 'Engine', 'type': 'enum', 'default': 'clusterprofiler',
-          'choices': ['clusterprofiler', 'gprofiler'], 'when': {'analysis': 'ora'},
+          'choices': ['clusterprofiler', 'gprofiler'], 'when': {'analysis': ['ora', 'detected']},
           'labels': {'clusterprofiler': 'clusterProfiler (R)',
                      'gprofiler': 'g:Profiler (web, gseapy/scanpy)'}},
          {'key': 'go_organism', 'label': 'Organism', 'type': 'enum', 'default': 'hsapiens',
@@ -542,7 +549,7 @@ STEPS = [
      ]},
     {'id': 'set_enrich', 'title': 'Set enrichment', 'kind': 'data', 'code': 1,
      'needs': ['psets', 'runs?'], 'provides': ['set_enrich'], 'skip': 'off',
-     'short': '{lists} vs {universe} ({database})',
+     'short': '{lists} vs {background} {universe} ({database})',
      'desc': 'Over-representation of GO / KEGG / Reactome terms in protein sets (no '
              'differential abundance needed): e.g. the clean proteins of one organism, or '
              'single- against multi-peptide groups. Optionally one list per group of runs (the '
@@ -552,8 +559,16 @@ STEPS = [
          {'key': 'lists', 'label': 'Protein sets to test', 'type': 'list', 'default': [],
           'placeholder': 'e.g. dros.clean',
           'help': 'Names from the Protein sets step above.'},
+         {'key': 'background', 'label': 'Background', 'type': 'enum', 'default': 'identified',
+          'key_default': True,
+          'choices': ['identified', 'proteome'],
+          'labels': {'identified': 'Identified protein groups (or the set below)',
+                     'proteome': 'Whole proteome of the organism'},
+          'help': 'Whole proteome: every gene the organism\'s annotation knows, so the '
+                  'test asks what is special about the list among all proteins rather than '
+                  'among those measured.'},
          {'key': 'universe', 'label': 'Background set', 'type': 'text', 'default': '',
-          'placeholder': 'every protein group identified',
+          'placeholder': 'every protein group identified', 'when': {'background': 'identified'},
           'help': 'A set name: terms are tested against it (it should contain the lists).'},
          {'key': 'per', 'label': 'One list per', 'type': 'enum', 'default': 'none',
           'choices': ['none', 'run', 'condition', 'batch', 'source'],
@@ -575,19 +590,44 @@ STEPS = [
           'type': 'float', 'default': 0.05, 'advanced': True},
      ]},
     {'id': 'annotate', 'title': 'Localization & complexes', 'kind': 'data', 'code': 1,
-     'needs': ['de', 'qcmat', 'features?', 'quant?'], 'provides': ['annot'], 'skip': 'off',
-     'short': '{go_organism}, {evidence} evidence',
-     'desc': 'Where the up / down proteins of each comparison are (GO cellular component, '
-             'rolled up to main compartments) and which protein complexes they belong to '
-             '(Complex Portal): compartments and complexes over-represented among them, and '
-             'each complex\'s subunits with their fold changes.',
+     'needs': ['de?', 'qcmat', 'features?', 'quant?', 'psets?'], 'provides': ['annot'],
+     'needs_when': {'de': {'proteins': 'de'}}, 'new_needs': ['psets'], 'skip': 'off',
+     'short': '{proteins}, {go_organism}, {evidence} evidence',
+     'desc': 'Where the proteins are (GO cellular component, rolled up to main compartments) '
+             'and which protein complexes they belong to (Complex Portal): compartments and '
+             'complexes over-represented among them, and each complex\'s subunits. The '
+             'proteins: the up / down lists of each comparison, all detected proteins (against '
+             'the whole proteome), or chosen protein sets / proteins.',
      'fields': [
          {'key': 'go_organism', 'label': 'Organism', 'type': 'enum', 'default': 'hsapiens',
           'choices': ORGANISMS},
+         {'key': 'proteins', 'label': 'Proteins', 'type': 'enum', 'default': 'de', 'key_default': True,
+          'choices': ['de', 'detected', 'subset'],
+          'labels': {'de': 'Up / down lists of each comparison',
+                     'detected': 'All detected proteins',
+                     'subset': 'Chosen protein sets or proteins'},
+          'help': 'Detected: every protein group of the QC matrix (kept by the feature cut, if '
+                  'any). Chosen: one list per protein set named below (Protein sets step '
+                  'above), and one list of the protein groups, accessions or genes given. '
+                  'Only the up / down lists need a differential-abundance step above.'},
+         {'key': 'subset', 'label': 'Protein sets or proteins', 'type': 'list', 'default': [],
+          'key_default': True,
+          'when': {'proteins': 'subset'}, 'placeholder': 'e.g. dros.clean, P12345, ACTB',
+          'help': 'Set names (one list each) and protein groups / accessions / genes (one '
+                  'list, "selected").'},
+         {'key': 'fc_from', 'label': 'Colour by the fold change of', 'type': 'text',
+          'default': '', 'key_default': True, 'placeholder': 'none', 'when': {'proteins': ['detected', 'subset']},
+          'help': 'A comparison of the differential-abundance step above (e.g. trt_vs_ctrl), '
+                  'to colour the proteins by; blank: no colour.'},
+         {'key': 'background', 'label': 'Compartments against', 'type': 'enum',
+          'default': 'measured', 'key_default': True, 'choices': ['measured', 'proteome'],
+          'when': {'proteins': 'subset'},
+          'labels': {'measured': 'The detected proteins', 'proteome': 'The whole proteome'},
+          'help': 'All detected proteins are always compared with the whole proteome.'},
          {'key': 'pval_thresh', 'label': 'P-value threshold', 'type': 'float', 'default': 0.01,
-          'help': 'The up / down lists, as in the Enrichment step.'},
+          'when': {'proteins': 'de'}, 'help': 'The up / down lists, as in the Enrichment step.'},
          {'key': 'fc_min', 'label': 'Min |log2 FC| for the lists', 'type': 'float',
-          'default': 1.0},
+          'default': 1.0, 'when': {'proteins': 'de'}},
          {'key': 'evidence', 'label': 'Compartment annotations', 'type': 'enum',
           'default': 'all', 'choices': ['all', 'experimental'],
           'labels': {'all': 'Every evidence code',
@@ -607,20 +647,42 @@ STEPS = [
           'when': {'complexes': True}},
      ]},
     {'id': 'string_network', 'title': 'STRING network', 'kind': 'data', 'code': 1,
-     'needs': ['de', 'qcmat', 'features?', 'quant?'], 'provides': ['string'], 'skip': 'off',
-     'short': '{network_type}, score ≥ {required_score}',
+     'needs': ['de?', 'qcmat', 'features?', 'quant?', 'psets?'], 'provides': ['string'],
+     'needs_when': {'de': {'proteins': 'de'}}, 'new_needs': ['psets'], 'skip': 'off',
+     'short': '{proteins}, {network_type}, score ≥ {required_score}',
      'desc': 'Known and predicted interactions among the up / down proteins of each '
-             'comparison, from the STRING web API (string-db.org). Sends the proteins\' '
-             'accessions to string-db.org; needs internet on the node.',
+             'comparison, all detected proteins, or chosen protein sets / proteins, from the '
+             'STRING web API (string-db.org). Sends the proteins\' accessions to '
+             'string-db.org; needs internet on the node.',
      'fields': [
          {'key': 'go_organism', 'label': 'Organism', 'type': 'enum', 'default': 'hsapiens',
           'choices': ORGANISMS},
+         {'key': 'proteins', 'label': 'Proteins', 'type': 'enum', 'default': 'de', 'key_default': True,
+          'choices': ['de', 'detected', 'subset'],
+          'labels': {'de': 'Up / down lists of each comparison',
+                     'detected': 'All detected proteins',
+                     'subset': 'Chosen protein sets or proteins'},
+          'help': 'Detected: every protein group of the QC matrix (kept by the feature cut, if '
+                  'any). Chosen: one list per protein set named below (Protein sets step '
+                  'above), and one list of the protein groups, accessions or genes given. '
+                  'Only the up / down lists need a differential-abundance step above.'},
+         {'key': 'subset', 'label': 'Protein sets or proteins', 'type': 'list', 'default': [],
+          'key_default': True,
+          'when': {'proteins': 'subset'}, 'placeholder': 'e.g. dros.clean, P12345, ACTB',
+          'help': 'Set names (one list each) and protein groups / accessions / genes (one '
+                  'list, "selected").'},
+         {'key': 'fc_from', 'label': 'Colour by the fold change of', 'type': 'text',
+          'default': '', 'key_default': True, 'placeholder': 'none', 'when': {'proteins': ['detected', 'subset']},
+          'help': 'A comparison of the differential-abundance step above (e.g. trt_vs_ctrl), '
+                  'to colour the proteins by; blank: no colour.'},
          {'key': 'pval_thresh', 'label': 'P-value threshold', 'type': 'float', 'default': 0.01,
-          'help': 'The up / down lists, as in the Enrichment step.'},
+          'when': {'proteins': 'de'}, 'help': 'The up / down lists, as in the Enrichment step.'},
          {'key': 'fc_min', 'label': 'Min |log2 FC| for the lists', 'type': 'float',
-          'default': 1.0},
-         {'key': 'max_proteins', 'label': 'At most this many proteins per comparison',
-          'type': 'int', 'default': 300, 'help': 'The most significant first.'},
+          'default': 1.0, 'when': {'proteins': 'de'}},
+         {'key': 'max_proteins', 'label': 'At most this many proteins per list',
+          'type': 'int', 'default': 300,
+          'help': 'Up / down lists: the most significant first; otherwise the most abundant '
+                  'first (STRING draws a few hundred proteins at most usefully).'},
          {'key': 'required_score', 'label': 'Minimum interaction score', 'type': 'int',
           'default': 700,
           'help': 'STRING combined score, 0-1000: 400 medium, 700 high, 900 highest '
@@ -1566,6 +1628,10 @@ def _providers(nodes, nid, multiplexed):
         got = next((a for a in chain if nodes[a]['active']
                     and art in step(nodes[a]['step'])['provides']), None)
         prov[art] = got
+        cond = (s.get('needs_when') or {}).get(art)
+        if cond and all(n['params'].get(k) in (v if isinstance(v, list) else [v])
+                        for k, v in cond.items()):
+            optional = False
         if got is None and not optional:
             title = next((x['title'] for x in STEPS if art in x['provides']), art)
             errs.append(f'needs {title} above it')

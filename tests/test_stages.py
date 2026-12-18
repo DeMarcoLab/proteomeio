@@ -335,13 +335,14 @@ def synthetic_rna(report, path, seed=1):
 
 class EnrichDotTest(_ReportFixture, unittest.TestCase):
 
-    def _run(self, name, fake):
+    def _run(self, name, fake, params=None):
         out = os.path.join(self.out, name)
         os.makedirs(out)
         cfg = self.config(out)
         ids = o._Ids(cfg['nodes'])
         enr = next(k for k, n in cfg['nodes'].items() if n['step'] == 'enrich')
         cfg['nodes'][enr]['skip'] = False
+        cfg['nodes'][enr].setdefault('params', {}).update(params or {})
         dot = o._add(cfg, ids, 'plot_enrich_dot', enr, {}, False)
         real = stages._run_enrich_r
         stages._run_enrich_r = fake
@@ -386,6 +387,26 @@ class EnrichDotTest(_ReportFixture, unittest.TestCase):
         self.assertTrue(set(g['list']) <= {'up', 'down'})
         self.assertEqual(g['symbol'].iloc[0], f'S{g["Protein.Group"].iloc[0][1:]}')
         self.assertTrue(((g['list'] == 'up') == (g['log2FC'] > 0)).all())
+
+    def test_detected_vs_proteome(self):
+        calls = []
+
+        def fake(ctx, mode, df, prefix, universe=None, p=None):
+            calls.append((mode, prefix, universe, len(df)))
+            t = pd.DataFrame({'ID': ['T1'], 'Description': 'term', 'p.adjust': 0.01,
+                              'GeneRatio': '2/10', 'Count': 2})
+            return t, pd.DataFrame()
+        st = self._run('det', fake, {'analysis': 'detected'})
+        self.assertIn(st['state'], ('done', 'current'), st)
+        self.assertEqual(len(calls), 1)
+        mode, prefix, universe, n = calls[0]
+        self.assertEqual((mode, prefix, universe), ('ora', 'detected', None))
+        enr = next(r for r in o.status(os.path.join(self.out, 'det'))['nodes']
+                   if r['step'] == 'enrich')
+        self.assertEqual(enr['record']['summary']['detected'], {'proteins': n, 'terms': 1})
+        self.assertEqual([t['file'] for t in enr['record']['manifest']['tables']],
+                         ['enrich_detected.tsv'])
+        self.assertIn('every annotated gene', st['record']['manifest']['plots'][0]['info'])
 
     def test_no_terms_anywhere(self):
         st = self._run('none', lambda *a, **k: (pd.DataFrame(), pd.DataFrame()))
@@ -468,6 +489,62 @@ class AnnotateTest(_ReportFixture, unittest.TestCase):
                    if p['file'] == 'complexes_trt_vs_ctrl.png')
         self.assertIn('hits', cxp)   # subunit dots select proteins
 
+    def _run_scope(self, name, params):
+        out, cfg, ids = self._cfg(name)
+        cpx = os.path.join(out, '7227.tsv')
+        with open(cpx, 'w') as f:
+            f.write(COMPLEX_TAB)
+        node = next(k for k, n in cfg['nodes'].items() if n['step'] == 'annotate')
+        cfg['nodes'][node].update(skip=False, params=dict(params, complex_file=cpx))
+        prot = mock.Mock(return_value=({'Nucleus': 2000, 'Cytosol': 8000}, 10000, 20000))
+        with mock.patch.object(stages, '_run_annotate_r', _fake_annotate), \
+                mock.patch.object(stages, '_proteome_compartments', prot):
+            st = stages.run(out, config=cfg)
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        status = {r['id']: r for r in o.status(out)['nodes']}
+        return status, node, os.path.join(out, status[node]['dir']), prot
+
+    def test_detected_vs_proteome(self):
+        status, node, d, prot = self._run_scope('annot_det', {'proteins': 'detected'})
+        self.assertEqual(prot.call_count, 1)
+        rec = status[node]['record']
+        self.assertEqual(rec['summary']['mode'], 'detected')
+        self.assertEqual(list(rec['summary']['comparisons']), ['detected'])
+        ct = pd.read_csv(os.path.join(d, 'compartments_detected.tsv'), sep='\t')
+        self.assertEqual(set(ct['list']), {'in'})
+        self.assertEqual(set(ct['background']), {'proteome'})
+        nuc = ct[ct['compartment'] == 'Nucleus'].iloc[0]
+        self.assertEqual((nuc['in_background'], nuc['background_size']), (2000, 10000))
+        cx = pd.read_csv(os.path.join(d, 'complexes_detected.tsv'), sep='\t')
+        self.assertIn('p_in', cx)
+        self.assertTrue((cx['in_list'] == cx['measured']).all())
+        plots = [r for r in status.values() if r['step'] in ('plot_compartments', 'plot_complexes')]
+        files = {p['file'] for r in plots for p in r['record']['manifest']['plots']}
+        self.assertIn('complexes_detected.png', files)
+
+    def test_chosen_proteins(self):
+        status, node, d, prot = self._run_scope(
+            'annot_sub', {'proteins': 'subset', 'subset': ['P00005', 'P00006', 'P00007', 'P00100',
+                                                           'NOPE']})
+        self.assertEqual(prot.call_count, 0)   # against the detected proteins
+        ct = pd.read_csv(os.path.join(d, 'compartments_selected.tsv'), sep='\t')
+        self.assertEqual(set(ct['background']), {'detected'})
+        self.assertEqual(ct['list_size'].max(), 4)
+        m = pd.read_csv(os.path.join(d, 'complex_members_selected.tsv'), sep='\t',
+                        keep_default_na=False)
+        self.assertEqual(set(m.loc[m['Protein.Group'].isin(['P00005', 'P00006']), 'list']), {'in'})
+
+    def test_chosen_needs_no_de(self):
+        _, cfg, _ = self._cfg('annot_tree')
+        de = next(k for k, n in cfg['nodes'].items() if n['step'] == 'de_fit')
+        node = next(k for k, n in cfg['nodes'].items() if n['step'] == 'annotate')
+        cfg['nodes'][de]['skip'] = True
+        cfg['nodes'][node]['skip'] = False
+        self.assertIn('Differential', o.resolve(cfg)['nodes'][node]['error'])
+        cfg['nodes'][node].setdefault('params', {})['proteins'] = 'detected'
+        self.assertEqual(o.resolve(cfg)['nodes'][node]['error'], '')
+
     def test_complexes_unavailable_keeps_compartments(self):
         out, cfg, ids = self._cfg('annot_nocpx')
         node = next(k for k, n in cfg['nodes'].items() if n['step'] == 'annotate')
@@ -538,6 +615,38 @@ class StringTest(_ReportFixture, unittest.TestCase):
         p = status[plot]['record']['manifest']['plots']
         self.assertIn('string_trt_vs_ctrl.png', {x['file'] for x in p})
         self.assertTrue(all('hits' in x for x in p if x['file'].startswith('string_')))
+
+    def test_detected_most_abundant(self):
+        out = os.path.join(self.out, 'string_det')
+        os.makedirs(out)
+        cfg = self.config(out)
+        ids = o._Ids(cfg['nodes'])
+        qm = next(k for k, n in cfg['nodes'].items() if n['step'] == 'feature_cut')
+        node = o._add(cfg, ids, 'string_network', qm, {'proteins': 'detected', 'max_proteins': 20,
+                                                       'go_organism': 'dmelanogaster'}, False)
+        plot = o._add(cfg, ids, 'plot_string', node, {}, False)
+
+        def fake_api(method, data, fmt='tsv'):
+            if method == 'version':
+                return [{'string_version': '12.0'}]
+            if method == 'get_string_ids':
+                q = data['identifiers'].split('\r')
+                return pd.DataFrame({'queryItem': q, 'stringId': [f'7227.S{x[1:]}' for x in q],
+                                     'preferredName': [f'g{x[1:]}' for x in q]})
+            sids = data['identifiers'].split('\r')
+            return pd.DataFrame({'stringId_A': sids[:-1], 'stringId_B': sids[1:],
+                                 'preferredName_A': 'a', 'preferredName_B': 'b', 'score': '0.9'})
+        with mock.patch.object(stages, '_string_api', fake_api):
+            st = stages.run(out, config=cfg)
+        bad = {k: v for k, v in st['nodes'].items() if v['state'] not in ('done', 'current')}
+        self.assertEqual(bad, {})
+        status = {r['id']: r for r in o.status(out)['nodes']}
+        s = status[node]['record']['summary']
+        self.assertEqual(s['mode'], 'detected')
+        self.assertEqual(s['comparisons']['detected']['proteins'], 20)
+        self.assertGreater(s['comparisons']['detected']['of'], 20)
+        self.assertIn('string_detected.png',
+                      {x['file'] for x in status[plot]['record']['manifest']['plots']})
 
     def test_not_in_default_workflow(self):
         steps = {n['step'] for n in o.template()['nodes'].values()}
