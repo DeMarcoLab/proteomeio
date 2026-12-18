@@ -2321,6 +2321,16 @@ def step_enrich(ctx):
     p = ctx.params
     universe = list(_qcmat(ctx).columns)
     kept = _kept_proteins(ctx, universe)
+    if p['analysis'] == 'sets':
+        out, uni = _set_enrichment(ctx, p['set_lists'], p['set_background'], p['set_universe'],
+                                   p['set_per'], p['go_organism'],
+                                   dict(p, go_method='clusterprofiler'))
+        shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
+        ctx.summary = {'analysis': 'sets', 'database': p['database'], 'lists': out,
+                       'background': uni, 'comparisons': {}}
+        return
+    if p['go_organism'] == 'auto':
+        raise ValueError('organism "auto" is for protein sets only; choose the organism')
     if p['analysis'] == 'detected':
         res = _enrich_detected(ctx, kept)
         shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
@@ -2423,18 +2433,32 @@ def _enrich_ids(groups):
     return [';'.join(strip_source(a) for a in str(g).split(';') if a) for g in groups]
 
 
-def step_set_enrich(ctx):
-    p = ctx.params
-    if not p['lists']:
+_ORGANISM_CODES = {}
+for _c, _o in _SPECIES_ORGANISM.items():
+    _ORGANISM_CODES.setdefault(_o, set()).add(_c)
+
+
+def _set_enrichment(ctx, lists_, background, universe_set, per, organism, rp):
+    """Over-representation of protein sets: one list per set (and per group
+    of runs with *per*), each against *background*: 'identified' (every
+    identified group of the list's organism), 'set' (the set *universe_set*)
+    or 'proteome' (every annotated gene of the organism). Writes
+    enrich_<list>.tsv and set_enrich.json; returns (summary of the lists,
+    background size or 'proteome')."""
+    if not lists_:
         raise ValueError('give the protein sets to test')
     t = _psets(ctx)
     gr = pd.read_parquet(ctx.inp('psets', 'group_runs.parquet'))
-    proteome = p.get('background') == 'proteome'
-    universe = (_set_members(ctx, [p['universe']]) if p['universe'].strip() and not proteome
-                else set(gr['Protein.Group'].astype(str)))
-    groups = _run_groups(ctx, p['per'])
+    proteome = background == 'proteome'
+    if background == 'set':
+        if not universe_set.strip():
+            raise ValueError('name the background set')
+        universe = _set_members(ctx, [universe_set])
+    else:
+        universe = set(gr['Protein.Group'].astype(str))
+    groups = _run_groups(ctx, per)
     lists = {}
-    for name in p['lists']:
+    for name in lists_:
         members = _set_members(ctx, [name]) & universe
         if groups is None:
             lists[name] = members
@@ -2442,10 +2466,10 @@ def step_set_enrich(ctx):
         for g, rs in groups.items():
             seen = set(gr.loc[gr['Run'].isin(rs), 'Protein.Group'].astype(str))
             lists[f'{name} {g}'] = members & seen
-    rp = dict(p, go_method='clusterprofiler')
+    codes_of = t['organism'].astype(str).str.upper().str.split('+') if 'organism' in t else None
     out, files = {}, {}
     for label, members in lists.items():
-        org = p['go_organism']
+        org = organism
         if org == 'auto':
             codes = t.loc[t.index.isin(members), 'organism'].value_counts()
             org = next((_SPECIES_ORGANISM[c] for c in codes.index if c in _SPECIES_ORGANISM), None)
@@ -2457,33 +2481,52 @@ def step_set_enrich(ctx):
             print(f'  {label}: empty')
             out[label] = {'proteins': 0, 'terms': 0}
             continue
+        # The identified background of the list's organism only: other
+        # organisms' groups (e.g. human in a fly sample) are not its genes.
+        uni = universe
+        if background == 'identified' and codes_of is not None and org in _ORGANISM_CODES:
+            mine = set(t.index[codes_of.apply(lambda c: bool(set(c) & _ORGANISM_CODES[org]))])
+            if universe & mine:
+                uni = (universe & mine) | members
         safe = re.sub(r'[^A-Za-z0-9_.+-]+', '_', label)
         try:
             res, _ = _run_enrich_r(ctx, 'ora',
                                    pd.DataFrame({'gene': _enrich_ids(sorted(members)),
                                                  'direction': 'up'}),
                                    f'set_{safe}',
-                                   universe=None if proteome else _enrich_ids(sorted(universe)),
+                                   universe=None if proteome else _enrich_ids(sorted(uni)),
                                    p=dict(rp, go_organism=org))
         except Exception as exc:
-            print(f'  {label} failed: {exc}')
-            out[label] = 'failed'
+            msg = ' '.join(str(exc).split())[-300:]
+            print(f'  {label} failed: {msg}')
+            out[label] = f'failed: {msg}'
             continue
         if not res.empty:
             name = f'enrich_{safe}.tsv'
             against = ('the whole proteome (every annotated gene)' if proteome else
-                       f'{p["universe"] or "every protein group identified"} '
-                       f'({len(universe)})')
-            ctx.table(res, name, f'{p["database"]}: {label}', index=False,
+                       f'{universe_set} ({len(uni)})' if background == 'set' else
+                       f'every protein group identified of {org} ({len(uni)})')
+            ctx.table(res, name, f'{rp["database"]}: {label}', index=False,
                       caption=f'Terms over-represented among the {len(members)} protein groups '
                               f'of {label}, against {against}; {org}.',
                       info=_ora_info(rp))
             files[label] = name
-        out[label] = {'proteins': int(len(members)), 'terms': int(len(res)), 'organism': org}
-        print(f'  {label}: {len(members)} protein groups -> {len(res)} terms ({org})')
+        out[label] = {'proteins': int(len(members)), 'terms': int(len(res)), 'organism': org,
+                      'background': 'proteome' if proteome else int(len(uni))}
+        print(f'  {label}: {len(members)} protein groups vs {out[label]["background"]} '
+              f'-> {len(res)} terms ({org})')
     opt.write_json(ctx.path('set_enrich.json'), {'lists': list(lists), 'files': files})
+    return out, 'proteome' if proteome else int(len(universe))
+
+
+def step_set_enrich(ctx):
+    p = ctx.params
+    bg = ('proteome' if p.get('background') == 'proteome'
+          else 'set' if p['universe'].strip() else 'identified')
+    out, uni = _set_enrichment(ctx, p['lists'], bg, p['universe'], p['per'], p['go_organism'],
+                               dict(p, go_method='clusterprofiler'))
     shutil.rmtree(os.path.join(ctx.dir, 'work'), ignore_errors=True)
-    ctx.summary = {'lists': out, 'universe': 'proteome' if proteome else int(len(universe))}
+    ctx.summary = {'lists': out, 'universe': uni}
 
 
 def _columns_of(ctx, per, kept_only):
@@ -2639,13 +2682,24 @@ def plot_step_set_summary(ctx):
                   'shared-precursor category (columns) and group of runs (rows).')
 
 
+def _set_enrich_art(ctx):
+    """The artifact holding protein-set enrichment: the old Set enrichment
+    step's, or an Enrichment step's on protein sets."""
+    if ctx.has('set_enrich'):
+        return 'set_enrich'
+    if ctx.has('enrich') and (ctx.rec('enrich').get('summary') or {}).get('analysis') == 'sets':
+        return 'enrich'
+    raise ValueError('needs an Enrichment step on protein sets above')
+
+
 def plot_step_set_enrich(ctx):
     p = ctx.params
-    info = opt.read_json(ctx.inp('set_enrich', 'set_enrich.json'), {}) or {}
+    art = _set_enrich_art(ctx)
+    info = opt.read_json(ctx.inp(art, 'set_enrich.json'), {}) or {}
     terms = {}
     for label in info.get('lists', []):
         f = info.get('files', {}).get(label)
-        terms[label] = (pd.read_csv(ctx.inp('set_enrich', f), sep='\t') if f
+        terms[label] = (pd.read_csv(ctx.inp(art, f), sep='\t') if f
                         else pd.DataFrame(columns=['ID', 'Description', 'p.adjust']))
     labels = [k for k in terms]
     if not labels:
@@ -3013,9 +3067,9 @@ def step_rna_de(ctx):
 
     enrich = {}
     ep = ctx.provider('enrich')[1] if p['enrich'] and ctx.has('enrich') else None
-    if ep and ep['analysis'] == 'detected':
-        print('  the Enrichment step above tests the detected proteins, not comparisons: '
-              'no RNA enrichment')
+    if ep and ep['analysis'] in ('detected', 'sets'):
+        print('  the Enrichment step above tests the detected proteins or protein sets, not '
+              'comparisons: no RNA enrichment')
     elif ep:
         if ep['analysis'] == 'ora' and ep['go_method'] == 'gprofiler':
             print('  Note: the protein enrichment used g:Profiler; the RNA runs clusterProfiler '
@@ -3818,6 +3872,29 @@ def plot_step_enrich_dot(ctx):
     d = os.path.dirname(ctx.inp('enrich', 'stage.json'))
     summ = ctx.rec('enrich').get('summary', {}) or {}
     gsea = summ.get('analysis') == 'gsea'
+    if summ.get('analysis') == 'sets':
+        info = opt.read_json(os.path.join(d, 'set_enrich.json'), {}) or {}
+        tables, titled = {}, {}
+        for label in info.get('lists', []):
+            f = (info.get('files') or {}).get(label)
+            res = (summ.get('lists') or {}).get(label)
+            tables[label] = pd.read_csv(os.path.join(d, f), sep='\t') if f else pd.DataFrame()
+            if isinstance(res, str):
+                titled[label] = res if len(res) < 80 else res[:77] + '…'
+            elif not f:
+                titled[label] = 'no terms'
+        if not tables:
+            titled[''] = 'No protein sets were tested'
+        info = (f'One panel per protein set: the top {ctx.params["top_n"]} terms by adjusted p '
+                'against the step\'s background.\nx: gene ratio, the fraction of the set\'s '
+                'annotated proteins that carry the term. Dot size: proteins of the set with the '
+                'term. Colour: -log10 adjusted p (brighter / yellow is more significant).')
+        items = list(tables.items())
+        for i in range(0, max(len(items), 1), 8):
+            ctx.fig(plot_enrich_dot(dict(items[i:i + 8]), ctx.params['top_n'], titled),
+                    f'enrich_dot{"" if i == 0 else f"_{i // 8 + 1}"}.png', 'Enrichment dot plot',
+                    info=info)
+        return
     # One panel per list the enrich step ran, in its order: a list with no
     # terms has no table, so it gets an empty panel rather than vanishing.
     names, notes = [], {}

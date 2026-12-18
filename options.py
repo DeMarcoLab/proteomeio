@@ -505,22 +505,45 @@ STEPS = [
           'choices': ['batch', 'missingness', 'covariates'], 'when': {'method': 'regress'}},
      ]},
     {'id': 'enrich', 'title': 'Enrichment', 'kind': 'data', 'code': 1,
-     'needs': ['de?', 'qcmat', 'features?'], 'provides': ['enrich'], 'skip': 'off',
+     'needs': ['de?', 'qcmat', 'features?', 'psets?', 'runs?'], 'provides': ['enrich'],
+     'skip': 'off',
      # An optional need that the parameters make required.
      'needs_when': {'de': {'analysis': ['ora', 'gsea']}},
+     # Inputs read only with these parameters: left out of the node key otherwise.
+     'quiet_needs': {'psets': {'analysis': 'sets'}, 'runs': {'analysis': 'sets'}},
      'short': '{analysis} {database} ({go_organism})',
      'desc': 'Over-representation of up / down proteins against the measured background, '
-             'GSEA on all proteins ranked by the test statistic, or the detected proteins '
-             'against the whole proteome (no comparison needed).',
+             'GSEA on all proteins ranked by the test statistic, the detected proteins '
+             'against the whole proteome, or protein sets (e.g. the clean proteins of one '
+             'organism) against a background; the last two need no comparison.',
      'fields': [
          {'key': 'analysis', 'label': 'Analysis', 'type': 'enum', 'default': 'ora',
-          'choices': ['ora', 'gsea', 'detected'],
+          'choices': ['ora', 'gsea', 'detected', 'sets'],
           'labels': {'ora': 'Over-representation (up / down lists)',
                      'gsea': 'GSEA (ranked list)',
-                     'detected': 'Detected proteins vs the whole proteome'},
+                     'detected': 'Detected proteins vs the whole proteome',
+                     'sets': 'Protein sets vs a background'},
           'help': 'Detected: every protein group of the QC matrix (kept by the feature cut, '
-                  'if any) against all annotated genes of the organism; no differential '
-                  'abundance step needed. Up / down lists and GSEA need one above.'},
+                  'if any) against all annotated genes of the organism. Protein sets: the '
+                  'sets named below (Protein sets step above), optionally one list per group '
+                  'of runs. Up / down lists and GSEA need a differential-abundance step above.'},
+         {'key': 'set_lists', 'label': 'Protein sets to test', 'type': 'list', 'default': [],
+          'key_default': True, 'when': {'analysis': 'sets'}, 'placeholder': 'e.g. dros.clean',
+          'help': 'Names from the Protein sets step above.'},
+         {'key': 'set_background', 'label': 'Background', 'type': 'enum',
+          'default': 'identified', 'key_default': True, 'when': {'analysis': 'sets'},
+          'choices': ['identified', 'set', 'proteome'],
+          'labels': {'identified': 'Identified protein groups of the list\'s organism',
+                     'set': 'A protein set', 'proteome': 'Whole proteome of the organism'}},
+         {'key': 'set_universe', 'label': 'Background set', 'type': 'text', 'default': '',
+          'key_default': True, 'when': {'analysis': 'sets', 'set_background': 'set'},
+          'help': 'A set name: terms are tested against it (it should contain the lists).'},
+         {'key': 'set_per', 'label': 'One list per', 'type': 'enum', 'default': 'none',
+          'key_default': True, 'when': {'analysis': 'sets'},
+          'choices': ['none', 'run', 'condition', 'batch', 'source'],
+          'labels': {'none': 'Set (whole data)', 'run': 'Run', 'condition': 'Condition',
+                     'batch': 'Batch', 'source': 'Source report'},
+          'help': 'The set\'s groups identified in any run of the group (kept runs only).'},
          {'key': 'database', 'label': 'Gene sets', 'type': 'enum', 'default': 'GO',
           'choices': ['GO', 'KEGG', 'Reactome'],
           'help': 'KEGG is downloaded at run time (needs internet on the node); Reactome '
@@ -530,7 +553,9 @@ STEPS = [
           'labels': {'clusterprofiler': 'clusterProfiler (R)',
                      'gprofiler': 'g:Profiler (web, gseapy/scanpy)'}},
          {'key': 'go_organism', 'label': 'Organism', 'type': 'enum', 'default': 'hsapiens',
-          'choices': ORGANISMS},
+          'choices': ORGANISMS + ['auto'],
+          'help': 'auto (protein sets only): each list\'s organism from the UniProt species '
+                  'code of most of its groups (HUMAN, MOUSE, RAT, DANRE, DROME, CAEEL).'},
          {'key': 'go_ontology', 'label': 'Ontology', 'type': 'enum', 'default': 'BP',
           'choices': ['BP', 'CC', 'MF', 'ALL'], 'when': {'database': 'GO'}},
          {'key': 'simplify', 'label': 'Merge redundant GO terms', 'type': 'bool',
@@ -547,7 +572,10 @@ STEPS = [
          {'key': 'qval_cutoff', 'label': 'Report terms with adjusted p below',
           'type': 'float', 'default': 0.05, 'advanced': True},
      ]},
-    {'id': 'set_enrich', 'title': 'Set enrichment', 'kind': 'data', 'code': 1,
+    # Retired: the Enrichment step's protein-sets analysis does this. Kept so
+    # analyses that have one still run; not offered for new steps.
+    {'id': 'set_enrich', 'title': 'Set enrichment (old)', 'kind': 'data', 'code': 1,
+     'retired': True,
      'needs': ['psets', 'runs?'], 'provides': ['set_enrich'], 'skip': 'off',
      'short': '{lists} vs {background} {universe} ({database})',
      'desc': 'Over-representation of GO / KEGG / Reactome terms in protein sets (no '
@@ -591,7 +619,8 @@ STEPS = [
      ]},
     {'id': 'annotate', 'title': 'Localization & complexes', 'kind': 'data', 'code': 1,
      'needs': ['de?', 'qcmat', 'features?', 'quant?', 'psets?'], 'provides': ['annot'],
-     'needs_when': {'de': {'proteins': 'de'}}, 'new_needs': ['psets'], 'skip': 'off',
+     'needs_when': {'de': {'proteins': 'de'}},
+     'quiet_needs': {'psets': {'proteins': 'subset'}}, 'skip': 'off',
      'short': '{proteins}, {go_organism}, {evidence} evidence',
      'desc': 'Where the proteins are (GO cellular component, rolled up to main compartments) '
              'and which protein complexes they belong to (Complex Portal): compartments and '
@@ -648,7 +677,8 @@ STEPS = [
      ]},
     {'id': 'string_network', 'title': 'STRING network', 'kind': 'data', 'code': 1,
      'needs': ['de?', 'qcmat', 'features?', 'quant?', 'psets?'], 'provides': ['string'],
-     'needs_when': {'de': {'proteins': 'de'}}, 'new_needs': ['psets'], 'skip': 'off',
+     'needs_when': {'de': {'proteins': 'de'}},
+     'quiet_needs': {'psets': {'proteins': 'subset'}}, 'skip': 'off',
      'short': '{proteins}, {network_type}, score ≥ {required_score}',
      'desc': 'Known and predicted interactions among the up / down proteins of each '
              'comparison, all detected proteins, or chosen protein sets / proteins, from the '
@@ -930,9 +960,11 @@ PLOTS = [
          {'key': 'kept_only', 'label': 'Kept runs only', 'type': 'bool', 'default': True},
      ]},
     {'id': 'plot_set_enrich', 'title': 'Set enrichment overlap', 'icon': 'SEo',
-     'needs': ['set_enrich'], 'attach': ['set_enrich'],
+     'needs': ['set_enrich?', 'enrich?'], 'new_needs': ['enrich'],
+     'attach': ['set_enrich'],
      'desc': 'Significant terms of each list and the fraction of one list\'s terms found in '
-             'another\'s, with the top terms per list.',
+             'another\'s, with the top terms per list (below an Enrichment step on protein '
+             'sets).',
      'fields': [{'key': 'top_n', 'label': 'Terms per list', 'type': 'int', 'default': 10}]},
     {'id': 'plot_runs_per_protein', 'title': 'Runs per protein', 'icon': 'RpP',
      'needs': ['qcmat'], 'attach': ['feature_cut'], 'fields': []},
@@ -1629,8 +1661,7 @@ def _providers(nodes, nid, multiplexed):
                     and art in step(nodes[a]['step'])['provides']), None)
         prov[art] = got
         cond = (s.get('needs_when') or {}).get(art)
-        if cond and all(n['params'].get(k) in (v if isinstance(v, list) else [v])
-                        for k, v in cond.items()):
+        if cond and _params_match(n['params'], cond):
             optional = False
         if got is None and not optional:
             title = next((x['title'] for x in STEPS if art in x['provides']), art)
@@ -1655,6 +1686,11 @@ def _file_stamp(path):
         return None
 
 
+def _params_match(params, cond):
+    """Whether params meet cond ({key: value or [values]})."""
+    return all(params.get(k) in (v if isinstance(v, list) else [v]) for k, v in cond.items())
+
+
 def node_key(n, provider_keys):
     s = step(n['step'])
     files = {f['key']: _file_stamp(n['params'][f['key']])
@@ -1668,8 +1704,10 @@ def node_key(n, provider_keys):
                          for f in s['fields'])}
     # An optional input added to an existing step leaves the key alone while
     # nothing provides it (so earlier nodes of that step don't turn stale).
+    quiet = {a for a, cond in (s.get('quiet_needs') or {}).items()
+             if not _params_match(n['params'], cond)}
     reads = {a: k for a, k in provider_keys.items()
-             if not (k is None and a in s.get('new_needs', ()))}
+             if not (k is None and a in s.get('new_needs', ())) and a not in quiet}
     blob = json.dumps({'step': s['id'], 'code': s['code'], 'params': params,
                        'files': files, 'reads': reads}, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]

@@ -1122,6 +1122,53 @@ class MultiReportTest(_ReportFixture, unittest.TestCase):
         qi, ri = stages._match_pairs(q, r, {'match': 'precursor', 'within': 'all'})
         self.assertEqual(sorted(zip(qi, ri)), [(0, 10), (1, 11), (2, 10)])
 
+    def test_enrich_on_protein_sets(self):
+        """The Enrichment step's protein-sets analysis: no comparison needed, the
+        identified background limited to the list's organism."""
+        out = os.path.join(self.out, 'enrich_sets')
+        os.makedirs(out)
+        samples = [{'run': r, 'include': True, 'condition': r.split('_')[1]} for r in self.runs]
+        cfg = self.multi_config('merge', samples)
+        for n in cfg['nodes'].values():
+            if n['step'] == 'read':
+                n['params']['report'] = self.report_d
+                n['params']['report_label'] = ''
+            if n['step'] == 'protein_sets':
+                n['skip'] = False
+                n['params'] = {'compare': ['DROME vs HUMAN']}
+            if n['step'] == 'de_fit':
+                n['skip'] = True
+        enr = next(k for k, n in cfg['nodes'].items() if n['step'] == 'enrich')
+        cfg['nodes'][enr].update(skip=False, params={'analysis': 'sets', 'go_organism': 'auto',
+                                                     'set_lists': ['DROME.clean', 'HUMAN']})
+        cfg['nodes']['p95'] = {'step': 'plot_set_enrich', 'parent': enr, 'params': {}}
+        cfg['order'] = list(cfg['order']) + ['p95']
+        calls = []
+
+        def fake_enrich(ctx, mode, df, prefix, universe=None, p=None):
+            calls.append((prefix, len(df), len(universe), p['go_organism']))
+            return pd.DataFrame({'ID': ['GO:1'], 'Description': ['t'], 'p.adjust': [0.01],
+                                 'GeneRatio': ['1/2'], 'Count': [1]}), pd.DataFrame()
+        self.assertEqual(o.resolve(cfg)['nodes'][enr]['error'], '')
+        with mock.patch.object(stages, '_run_enrich_r', fake_enrich):
+            st = stages.run(out, config=cfg)
+        self.assertIn(st['nodes'][enr]['state'], ('done', 'current'))
+        self.assertIn(st['nodes']['p95']['state'], ('done', 'current'))
+        status = {r['id']: r for r in o.status(out)['nodes']}
+        summ = status[enr]['record']['summary']
+        self.assertEqual(summ['analysis'], 'sets')
+        self.assertEqual(sorted(summ['lists']), ['DROME.clean', 'HUMAN'])
+        orgs = {c[0]: c[3] for c in calls}
+        self.assertEqual(orgs, {'set_DROME.clean': 'dmelanogaster', 'set_HUMAN': 'hsapiens'})
+        # Each list's background: its own organism's groups, not every one.
+        bg = {c[0]: c[2] for c in calls}
+        self.assertLess(bg['set_DROME.clean'], summ['background'])
+        self.assertLess(bg['set_HUMAN'], summ['background'])
+        self.assertLessEqual(bg['set_DROME.clean'] + bg['set_HUMAN'], summ['background'] + 50)
+        dot = next(r for r in status.values() if r['step'] == 'plot_enrich_dot'
+                   and cfg['nodes'][r['id']]['parent'] == enr)
+        self.assertTrue(dot['record']['manifest']['plots'])
+
     def test_set_analyses(self):
         """Set enrichment, set heatmap / summary and shared identifications by set."""
         out = os.path.join(self.out, 'phase4')
